@@ -1,0 +1,175 @@
+#pragma once
+
+#if defined(_KERNEL_MODE) || defined(_NTDDK_) || defined(_NTIFS_)
+#include <ntifs.h>
+#else
+#include <windows.h>
+#include <winioctl.h>
+#endif
+
+#define DEVICE_NAME      L"\\Device\\KernelHelper"
+#define SYMBOLIC_NAME    L"\\DosDevices\\KernelHelper"
+#define USER_DEVICE_PATH "\\\\.\\KernelHelper"
+
+// IOCTL Definitions
+#define IOCTL_READ_AND_ALLOC_VA    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_WRITE_KERNEL_VA      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_MAP_PHYSICAL_MEM     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_UNMAP_PHYSICAL_MEM   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_TERMINATE_PROCESS    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_READ_PROCESS_MEM     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x806, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_PORT_READ            CTL_CODE(FILE_DEVICE_UNKNOWN, 0x807, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_PORT_WRITE           CTL_CODE(FILE_DEVICE_UNKNOWN, 0x808, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_VA_TO_PA             CTL_CODE(FILE_DEVICE_UNKNOWN, 0x809, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_MSR_READ             CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80A, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_MSR_WRITE            CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80B, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_GET_KERNEL_MODULE    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80C, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_CALL_KERNEL_VA       CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80D, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_GET_EPROCESS         CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80E, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_WALK_PAGE_TABLES     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x80F, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_MAP_IO_SPACE         CTL_CODE(FILE_DEVICE_UNKNOWN, 0x810, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_UNMAP_IO_SPACE       CTL_CODE(FILE_DEVICE_UNKNOWN, 0x811, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_READ_PHYSICAL_MEM    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x812, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_WRITE_PHYSICAL_MEM   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x813, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+#define MAX_KERNEL_CALL_ARGS 12
+
+#pragma pack(push, 8)
+
+// CacheType values matching WDK MEMORY_CACHING_TYPE:
+//   0 = MmNonCached
+//   1 = MmCached
+//   2 = MmWriteCombined
+
+// 13. Map / Re-Map Physical Memory via MmMapIoSpace -> User-Mode VA
+typedef struct _MAP_IOSPACE_REQUEST {
+    unsigned long long PhysicalAddress;   // Input: Target physical address
+    unsigned long long Size;              // Input: Byte count to map
+    unsigned long CacheType;              // Input: 0 = MmNonCached, 1 = MmCached, 2 = MmWriteCombined
+    unsigned long Reserved;               // Explicit 8-byte alignment padding
+    unsigned long long PreviousUserAddress; // Input (Optional): Non-zero to unmap/re-map an existing mapping
+    unsigned long long PreviousSize;        // Input (Optional): Size of PreviousUserAddress mapping
+    unsigned long long MappedUserAddress;   // Output: User-mode VA mapped to PhysicalAddress
+} MAP_IOSPACE_REQUEST, * PMAP_IOSPACE_REQUEST;
+
+// 14. Unmap User-Mode MmMapIoSpace View
+typedef struct _UNMAP_IOSPACE_REQUEST {
+    unsigned long long MappedUserAddress; // Input: User-mode VA returned by IOCTL_MAP_IO_SPACE
+    unsigned long long Size;              // Input: Byte count passed to IOCTL_MAP_IO_SPACE
+} UNMAP_IOSPACE_REQUEST, * PUNMAP_IOSPACE_REQUEST;
+
+// 15. Read & Write Physical Memory (PA <-> User Buffer)
+typedef struct _PHYS_MEM_IO_REQUEST {
+    unsigned long long PhysicalAddress;   // Input: Target physical address
+    unsigned long long UserBuffer;        // Input: Calling process user-mode buffer VA
+    unsigned long long Size;              // Input: Byte count to read/write
+    unsigned long CacheType;              // Input: 0 = MmNonCached, 1 = MmCached, 2 = MmWriteCombined (for MmMapIoSpace path)
+    unsigned long UseMmCopyMemory;        // Input (Read only): 1 = Try MmCopyMemory first (recommended for RAM), 0 = Force MmMapIoSpace
+    unsigned long long BytesTransferred;  // Output: Actual bytes copied
+} PHYS_MEM_IO_REQUEST, * PPHYS_MEM_IO_REQUEST;
+
+// 12. Hardware 4-Level Page Table Walk (CR3 -> PML4 -> PDPT -> PD -> PT)
+typedef struct _WALK_PAGE_TABLES_REQUEST {
+    unsigned long ProcessId;              // Input: Target PID (e.g., 4 for System)
+    unsigned long PageSize;               // Output: 0 = Unmapped, 4096 = 4KB, 2097152 = 2MB, 1073741824 = 1GB
+    unsigned long long VirtualAddress;    // Input: Target VA to walk
+    unsigned long long EprocessAddress;   // Output: Resolved EPROCESS VA
+    unsigned long long Cr3;               // Output: Masked DirectoryTableBase (CR3)
+    unsigned long long Pml4e;             // Output: Raw PML4 entry
+    unsigned long long Pdpte;             // Output: Raw PDPT entry
+    unsigned long long Pde;               // Output: Raw PD entry
+    unsigned long long Pte;               // Output: Raw PT entry
+    unsigned long long PhysicalAddress;   // Output: Resolved PA (0 if unmapped)
+    unsigned long FailedLevel;            // Output: 0 = Success, 1 = PML4, 2 = PDPT, 3 = PD, 4 = PT
+    unsigned long Reserved;               // Explicit 8-byte alignment padding
+} WALK_PAGE_TABLES_REQUEST, * PWALK_PAGE_TABLES_REQUEST;
+
+// 1. Read Kernel Virtual Memory -> Allocate User Buffer
+typedef struct _READ_VA_REQUEST {
+    unsigned long long TargetVA;          // Input: Kernel virtual address
+    unsigned long long Size;              // Input: Byte count
+    unsigned long long AllocatedUserPtr;  // Output: Newly allocated user-mode VA
+} READ_VA_REQUEST, * PREAD_VA_REQUEST;
+
+// 2. Write User Buffer -> Kernel Virtual Memory
+typedef struct _WRITE_VA_REQUEST {
+    unsigned long long TargetVA;          // Input: Kernel virtual address
+    unsigned long long SourceUserBuffer;  // Input: User-mode source VA
+    unsigned long long Size;              // Input: Byte count
+} WRITE_VA_REQUEST, * PWRITE_VA_REQUEST;
+
+// 3. Map & Unmap Physical Memory
+typedef struct _MAP_PHYS_REQUEST {
+    unsigned long long PhysicalAddress;   // Input: Arbitrary physical address (auto page-aligned)
+    unsigned long long Size;              // Input: Byte count to map
+    unsigned long long MappedUserAddress; // Output: Exact user-mode VA corresponding to PhysicalAddress
+} MAP_PHYS_REQUEST, * PMAP_PHYS_REQUEST;
+
+typedef struct _UNMAP_PHYS_REQUEST {
+    unsigned long long MappedUserAddress; // Input: User-mode VA returned by IOCTL_MAP_PHYSICAL_MEM
+} UNMAP_PHYS_REQUEST, * PUNMAP_PHYS_REQUEST;
+
+// 4. Terminate Process
+typedef struct _TERMINATE_PROC_REQUEST {
+    unsigned long ProcessId;              // Input: Target PID
+    long ExitStatus;                      // Input: NTSTATUS exit code
+} TERMINATE_PROC_REQUEST, * PTERMINATE_PROC_REQUEST;
+
+// 5. Read Cross-Process Virtual Memory
+typedef struct _READ_PROC_MEM_REQUEST {
+    unsigned long ProcessId;              // Input: Target PID
+    unsigned long Reserved;               // Explicit 8-byte alignment padding
+    unsigned long long TargetAddress;     // Input: Target process VA
+    unsigned long long UserBuffer;        // Input: Calling process destination VA
+    unsigned long long Size;              // Input: Bytes to read
+    unsigned long long BytesRead;         // Output: Actual bytes read
+} READ_PROC_MEM_REQUEST, * PREAD_PROC_MEM_REQUEST;
+
+// 6. Hardware I/O Port Read & Write (Size: 1, 2, or 4)
+typedef struct _PORT_IO_REQUEST {
+    unsigned short Port;                  // Input: I/O port address
+    unsigned char Size;                   // Input: Width in bytes (1, 2, or 4)
+    unsigned char Reserved;               // Explicit alignment padding
+    unsigned long Value;                  // Input (Write) / Output (Read)
+} PORT_IO_REQUEST, * PPORT_IO_REQUEST;
+
+// 7. Virtual Address -> Physical Address Conversion
+// If ProcessId == 0, translates a Kernel-Mode VA; otherwise translates a VA in ProcessId's context
+typedef struct _VA_TO_PA_REQUEST {
+    unsigned long ProcessId;              // Input: Target PID (0 = Kernel VA)
+    unsigned long LockPage;               // Input: 1 = Fault/lock page briefly to ensure valid PA, 0 = Direct query
+    unsigned long long VirtualAddress;    // Input: Virtual address to translate
+    unsigned long long PhysicalAddress;   // Output: Resolved physical address (0 if unmapped/paged out)
+} VA_TO_PA_REQUEST, * PVA_TO_PA_REQUEST;
+
+// 8. Model-Specific Register (MSR) Read & Write
+typedef struct _MSR_IO_REQUEST {
+    unsigned long MsrIndex;               // Input: MSR address (e.g., 0xC0000082 for IA32_LSTAR)
+    unsigned long CoreIndex;              // Input: Logical CPU core (0xFFFFFFFF = current core)
+    unsigned long long Value;             // Input (Write) / Output (Read)
+} MSR_IO_REQUEST, * PMSR_IO_REQUEST;
+
+// 9. Get Kernel Module Base & Size (e.g., "ntoskrnl.exe", "hal.dll", "fltmgr.sys")
+typedef struct _KERNEL_MODULE_REQUEST {
+    char ModuleName[256];                 // Input: Null-terminated module file name (case-insensitive)
+    unsigned long long ImageBase;         // Output: Kernel virtual base address
+    unsigned long ImageSize;              // Output: Size of image in bytes
+    unsigned long Reserved;               // Explicit 8-byte alignment padding
+} KERNEL_MODULE_REQUEST, * PKERNEL_MODULE_REQUEST;
+
+// 10. Arbitrary Kernel Function Call by VA
+typedef struct _KERNEL_CALL_REQUEST {
+    unsigned long long FunctionVA;                  // Input: Kernel virtual address of target function
+    unsigned long ArgCount;                         // Input: Number of arguments (0 to MAX_KERNEL_CALL_ARGS)
+    unsigned long Reserved;                         // Explicit 8-byte alignment padding
+    unsigned long long Args[MAX_KERNEL_CALL_ARGS];  // Input: Arguments cast to UINT64 (void*, int, HANDLE, etc.)
+    unsigned long long ReturnValue;                 // Output: RAX return value (ignore if target returns void)
+} KERNEL_CALL_REQUEST, * PKERNEL_CALL_REQUEST;
+
+// 11. Query EPROCESS Pointer by PID
+typedef struct _GET_EPROCESS_REQUEST {
+    unsigned long ProcessId;              // Input: Target PID (e.g., 4 for System)
+    unsigned long Reserved;               // Explicit 8-byte alignment padding
+    unsigned long long EprocessAddress;   // Output: Kernel virtual address of EPROCESS
+} GET_EPROCESS_REQUEST, * PGET_EPROCESS_REQUEST;
+#pragma pack(pop)

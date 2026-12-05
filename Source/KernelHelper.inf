@@ -1,0 +1,62 @@
+;
+; KernelHelper.inf
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System ; TODO: specify appropriate Class
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318} ; TODO: specify appropriate ClassGuid
+Provider    = %ManufacturerName%
+CatalogFile = KernelHelper.cat
+DriverVer   = ; TODO: set DriverVer in stampinf property pages
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+KernelHelper.sys = 1,,
+
+;*****************************************
+; Install Section
+;*****************************************
+
+[Manufacturer]
+%ManufacturerName% = Standard,NT$ARCH$.10.0...16299 ; %13% support introduced in build 16299
+
+[Standard.NT$ARCH$.10.0...16299]
+%KernelHelper.DeviceDesc% = KernelHelper_Device, Root\KernelHelper ; TODO: edit hw-id
+
+[KernelHelper_Device.NT]
+CopyFiles = File_Copy
+
+[File_Copy]
+KernelHelper.sys
+
+;-------------- Service installation
+[KernelHelper_Device.NT.Services]
+AddService = KernelHelper,%SPSVCINST_ASSOCSERVICE%, KernelHelper_Service_Inst
+
+; -------------- KernelHelper driver install sections
+[KernelHelper_Service_Inst]
+DisplayName    = %KernelHelper.SVCDESC%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\KernelHelper.sys
+
+[KernelHelper_Device.NT.Wdf]
+KmdfService = KernelHelper, KernelHelper_wdfsect
+
+[KernelHelper_wdfsect]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ManufacturerName = "<Your manufacturer name>" ;TODO: Replace with your manufacturer name
+DiskName = "KernelHelper Installation Disk"
+KernelHelper.DeviceDesc = "KernelHelper Device"
+KernelHelper.SVCDESC = "KernelHelper Service"
