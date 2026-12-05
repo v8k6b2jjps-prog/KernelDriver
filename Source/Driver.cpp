@@ -47,7 +47,7 @@ extern "C" {
     DRIVER_UNLOAD     DriverUnload;
 }
 
-// Dynamic function pointer type for MmCopyVirtualMemory (eliminates missing definition warnings)
+// Dynamic function pointer type for MmCopyVirtualMemory
 using fnMmCopyVirtualMemory = NTSTATUS(NTAPI*)(
     PEPROCESS SourceProcess,
     PVOID SourceAddress,
@@ -59,6 +59,19 @@ using fnMmCopyVirtualMemory = NTSTATUS(NTAPI*)(
     );
 
 static fnMmCopyVirtualMemory g_MmCopyVirtualMemory = nullptr;
+
+// Single-threaded IoSpace mapping tracker (initialized in DriverEntry)
+typedef struct _IOSPACE_MAPPING_ENTRY {
+    LIST_ENTRY ListEntry;
+    PEPROCESS OwnerProcess;
+    PVOID MappedUserAddress;   // Exact address returned to user (UserBaseAddress + pageOffset)
+    PVOID UserBaseAddress;     // Page-aligned base passed to MmUnmapLockedPages
+    PVOID KernelBaseAddress;   // Page-aligned base passed to MmUnmapIoSpace
+    PMDL Mdl;
+    SIZE_T MappedSize;         // Page-aligned span (Size + pageOffset)
+} IOSPACE_MAPPING_ENTRY, * PIOSPACE_MAPPING_ENTRY;
+
+static LIST_ENTRY g_IoSpaceMappingsList;
 
 // Helper: Validate user-mode pointer range safely
 static NTSTATUS ValidateUserBuffer(PVOID Address, SIZE_T Size, BOOLEAN WriteAccess) {
@@ -139,8 +152,12 @@ NTSTATUS WalkPageTablesForProcess(PWALK_PAGE_TABLES_REQUEST Req) {
 
     Req->EprocessAddress = (ULONGLONG)targetProcess;
 
-    // KPROCESS.DirectoryTableBase sits at offset 0x28 on x64 Windows
-    ULONGLONG rawCr3 = *(PULONGLONG)((PUCHAR)targetProcess + 0x28);
+    // Attach briefly to read active hardware CR3 directly without hardcoded EPROCESS offsets
+    KAPC_STATE apcState;
+    KeStackAttachProcess(targetProcess, &apcState);
+    ULONGLONG rawCr3 = __readcr3();
+    KeUnstackDetachProcess(&apcState);
+
     ObDereferenceObject(targetProcess);
 
     ULONGLONG cr3 = rawCr3 & PFN_MASK;
@@ -262,7 +279,6 @@ NTSTATUS InvokeKernelFunctionByVa(
         return STATUS_INVALID_PARAMETER;
     }
 
-    // Basic sanity check: ensure FunctionVA is in canonical kernel space and mapped
     if ((ULONG_PTR)FunctionVA < (ULONG_PTR)MmSystemRangeStart || !MmIsAddressValid(FunctionVA)) {
         return STATUS_ACCESS_VIOLATION;
     }
@@ -317,7 +333,6 @@ NTSTATUS GetKernelModuleInfo(const char* TargetModuleName, PULONGLONG OutImageBa
         return status;
     }
 
-    // Add slack in case a driver loads between the two calls
     bufferSize += 4096;
     auto modules = (PRTL_PROCESS_MODULES)ExAllocatePool2(POOL_FLAG_NON_PAGED, bufferSize, 'hlpK');
     if (!modules) return STATUS_INSUFFICIENT_RESOURCES;
@@ -330,7 +345,6 @@ NTSTATUS GetKernelModuleInfo(const char* TargetModuleName, PULONGLONG OutImageBa
 
     status = STATUS_NOT_FOUND;
 
-    // If caller passes empty string "", return module[0] (always ntoskrnl.exe / kernel image)
     if (TargetModuleName[0] == '\0' && modules->NumberOfModules > 0) {
         *OutImageBase = (ULONGLONG)modules->Modules[0].ImageBase;
         *OutImageSize = modules->Modules[0].ImageSize;
@@ -385,7 +399,6 @@ NTSTATUS ConvertVaToPa(ULONG ProcessId, PVOID VirtualAddress, BOOLEAN LockPage, 
 
     __try {
         if (LockPage) {
-            // Faults the page into RAM if paged out and locks its PFN during translation
             mdl = IoAllocateMdl(VirtualAddress, 1, FALSE, FALSE, nullptr);
             if (!mdl) {
                 status = STATUS_INSUFFICIENT_RESOURCES;
@@ -406,7 +419,7 @@ NTSTATUS ConvertVaToPa(ULONG ProcessId, PVOID VirtualAddress, BOOLEAN LockPage, 
             }
         }
         else {
-            status = STATUS_PARTIAL_COPY; // Page not currently present in RAM
+            status = STATUS_PARTIAL_COPY;
         }
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -426,62 +439,53 @@ NTSTATUS ConvertVaToPa(ULONG ProcessId, PVOID VirtualAddress, BOOLEAN LockPage, 
 }
 
 // -------------------------------------------------------------------------
-// 1. Read Kernel Virtual Memory -> Allocate User Buffer
+// 1. Read Kernel Virtual Memory -> Allocate User Buffer (PFN-Safe)
 // -------------------------------------------------------------------------
 NTSTATUS ReadKernelVaToNewUserBuffer(PVOID TargetVA, SIZE_T Size, PVOID* OutUserBuffer) {
     if (!TargetVA || Size == 0 || Size > MAXULONG || !OutUserBuffer) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    PMDL mdl = IoAllocateMdl(TargetVA, (ULONG)Size, FALSE, FALSE, nullptr);
-    if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
+    PVOID kTmp = ExAllocatePool2(POOL_FLAG_NON_PAGED, Size, 'rvMK');
+    if (!kTmp) return STATUS_INSUFFICIENT_RESOURCES;
 
-    __try {
-        MmProbeAndLockPages(mdl, KernelMode, IoReadAccess);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        IoFreeMdl(mdl);
-        return GetExceptionCode();
-    }
+    MM_COPY_ADDRESS srcAddr = { 0 };
+    srcAddr.VirtualAddress = TargetVA;
+    SIZE_T copied = 0;
 
-    PVOID mappedKernelView = MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
-    if (!mappedKernelView) {
-        MmUnlockPages(mdl);
-        IoFreeMdl(mdl);
-        return STATUS_INSUFFICIENT_RESOURCES;
+    NTSTATUS status = MmCopyMemory(kTmp, srcAddr, Size, MM_COPY_MEMORY_VIRTUAL, &copied);
+    if (!NT_SUCCESS(status) || copied != Size) {
+        ExFreePoolWithTag(kTmp, 'rvMK');
+        return NT_SUCCESS(status) ? STATUS_PARTIAL_COPY : status;
     }
 
     PVOID userAllocBase = nullptr;
     SIZE_T regionSize = Size;
-    NTSTATUS status = ZwAllocateVirtualMemory(
+    status = ZwAllocateVirtualMemory(
         ZwCurrentProcess(), &userAllocBase, 0, &regionSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE
     );
-
     if (!NT_SUCCESS(status)) {
-        MmUnlockPages(mdl);
-        IoFreeMdl(mdl);
+        ExFreePoolWithTag(kTmp, 'rvMK');
         return status;
     }
 
     __try {
-        RtlCopyMemory(userAllocBase, mappedKernelView, Size);
+        RtlCopyMemory(userAllocBase, kTmp, Size);
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         SIZE_T freeSize = 0;
         ZwFreeVirtualMemory(ZwCurrentProcess(), &userAllocBase, &freeSize, MEM_RELEASE);
-        MmUnlockPages(mdl);
-        IoFreeMdl(mdl);
+        ExFreePoolWithTag(kTmp, 'rvMK');
         return GetExceptionCode();
     }
 
-    MmUnlockPages(mdl);
-    IoFreeMdl(mdl);
+    ExFreePoolWithTag(kTmp, 'rvMK');
     *OutUserBuffer = userAllocBase;
     return STATUS_SUCCESS;
 }
 
 // -------------------------------------------------------------------------
-// 2. Write User Buffer -> Kernel Virtual Memory (Supports Read-Only Pages)
+// 2. Write User Buffer -> Kernel Virtual Memory (Page-by-Page PA Mapping)
 // -------------------------------------------------------------------------
 NTSTATUS WriteUserBufferToKernelVa(PVOID TargetVA, PVOID SourceUserBuffer, SIZE_T Size) {
     if (!TargetVA || Size == 0 || Size > MAXULONG) {
@@ -491,41 +495,55 @@ NTSTATUS WriteUserBufferToKernelVa(PVOID TargetVA, PVOID SourceUserBuffer, SIZE_
     NTSTATUS status = ValidateUserBuffer(SourceUserBuffer, Size, FALSE);
     if (!NT_SUCCESS(status)) return status;
 
-    PMDL mdl = IoAllocateMdl(TargetVA, (ULONG)Size, FALSE, FALSE, nullptr);
-    if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
+    PVOID kTmp = ExAllocatePool2(POOL_FLAG_NON_PAGED, Size, 'wvMK');
+    if (!kTmp) return STATUS_INSUFFICIENT_RESOURCES;
 
     __try {
-        MmProbeAndLockPages(mdl, KernelMode, IoReadAccess);
+        RtlCopyMemory(kTmp, SourceUserBuffer, Size);
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
-        IoFreeMdl(mdl);
+        ExFreePoolWithTag(kTmp, 'wvMK');
         return GetExceptionCode();
     }
 
-    PVOID mappedKernelView = MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
-    if (!mappedKernelView) {
-        MmUnlockPages(mdl);
-        IoFreeMdl(mdl);
-        return STATUS_INSUFFICIENT_RESOURCES;
+    PUCHAR dstVa = (PUCHAR)TargetVA;
+    PUCHAR srcBuf = (PUCHAR)kTmp;
+    SIZE_T remaining = Size;
+
+    while (remaining > 0) {
+        if (!MmIsAddressValid(dstVa)) {
+            status = STATUS_ACCESS_VIOLATION;
+            break;
+        }
+
+        ULONG_PTR pageOffset = (ULONG_PTR)dstVa & (PAGE_SIZE - 1);
+        SIZE_T chunk = PAGE_SIZE - pageOffset;
+        if (chunk > remaining) chunk = remaining;
+
+        PHYSICAL_ADDRESS pa = MmGetPhysicalAddress(dstVa);
+        if (pa.QuadPart == 0) {
+            status = STATUS_UNSUCCESSFUL;
+            break;
+        }
+
+        PHYSICAL_ADDRESS alignedPa = { 0 };
+        alignedPa.QuadPart = pa.QuadPart & ~((LONGLONG)PAGE_SIZE - 1);
+
+        PVOID mappedPage = MmMapIoSpace(alignedPa, PAGE_SIZE, MmCached);
+        if (!mappedPage) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
+
+        RtlCopyMemory((PUCHAR)mappedPage + pageOffset, srcBuf, chunk);
+        MmUnmapIoSpace(mappedPage, PAGE_SIZE);
+
+        dstVa += chunk;
+        srcBuf += chunk;
+        remaining -= chunk;
     }
 
-    // Explicitly mark our temporary MDL system mapping RW so even .text/RO kernel pages can be written safely
-    status = MmProtectMdlSystemAddress(mdl, PAGE_READWRITE);
-    if (!NT_SUCCESS(status)) {
-        MmUnlockPages(mdl);
-        IoFreeMdl(mdl);
-        return status;
-    }
-
-    __try {
-        RtlCopyMemory(mappedKernelView, SourceUserBuffer, Size);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        status = GetExceptionCode();
-    }
-
-    MmUnlockPages(mdl);
-    IoFreeMdl(mdl);
+    ExFreePoolWithTag(kTmp, 'wvMK');
     return status;
 }
 
@@ -543,7 +561,6 @@ NTSTATUS MapPhysicalMemoryToUser(ULONGLONG PhysicalAddress, SIZE_T Size, PVOID* 
     NTSTATUS status = ZwOpenSection(&hSection, SECTION_MAP_READ | SECTION_MAP_WRITE, &objAttr);
     if (!NT_SUCCESS(status)) return status;
 
-    // Align down to 4KB page boundary and adjust viewSize to cover the intra-page offset
     ULONGLONG pageOffset = PhysicalAddress & (PAGE_SIZE - 1);
     LARGE_INTEGER alignedBase;
     alignedBase.QuadPart = PhysicalAddress - pageOffset;
@@ -573,8 +590,6 @@ NTSTATUS MapPhysicalMemoryToUser(ULONGLONG PhysicalAddress, SIZE_T Size, PVOID* 
 
 NTSTATUS UnmapPhysicalMemoryFromUser(PVOID MappedUserAddress) {
     if (!MappedUserAddress) return STATUS_INVALID_PARAMETER;
-
-    // ZwUnmapViewOfSection automatically unmaps the entire view containing MappedUserAddress
     return ZwUnmapViewOfSection(ZwCurrentProcess(), MappedUserAddress);
 }
 
@@ -655,31 +670,8 @@ NTSTATUS GetEprocessByPid(ULONG ProcessId, PULONGLONG OutEprocess) {
     }
 
     *OutEprocess = (ULONGLONG)targetProcess;
-
-    // Release the reference acquired by PsLookupProcessByProcessId
     ObDereferenceObject(targetProcess);
     return STATUS_SUCCESS;
-}
-
-typedef struct _IOSPACE_MAPPING_ENTRY {
-    LIST_ENTRY ListEntry;
-    PEPROCESS OwnerProcess;
-    PVOID UserAddress;
-    PVOID KernelAddress;
-    PMDL Mdl;
-    SIZE_T Size;
-} IOSPACE_MAPPING_ENTRY, * PIOSPACE_MAPPING_ENTRY;
-
-static LIST_ENTRY g_IoSpaceMappingsList;
-static KSPIN_LOCK g_IoSpaceMappingsLock;
-static BOOLEAN g_IoSpaceListInitialized = FALSE;
-
-static void EnsureIoSpaceListInit() {
-    if (!g_IoSpaceListInitialized) {
-        InitializeListHead(&g_IoSpaceMappingsList);
-        KeInitializeSpinLock(&g_IoSpaceMappingsLock);
-        g_IoSpaceListInitialized = TRUE;
-    }
 }
 
 static NTSTATUS ParseCacheType(ULONG RawCacheType, MEMORY_CACHING_TYPE* OutType) {
@@ -693,68 +685,63 @@ static NTSTATUS ParseCacheType(ULONG RawCacheType, MEMORY_CACHING_TYPE* OutType)
 
 NTSTATUS UnmapIoSpaceFromUser(PVOID MappedUserAddress) {
     if (!MappedUserAddress) return STATUS_INVALID_PARAMETER;
-    EnsureIoSpaceListInit();
-
-    PIOSPACE_MAPPING_ENTRY found = nullptr;
-    KIRQL oldIrql;
-    KeAcquireSpinLock(&g_IoSpaceMappingsLock, &oldIrql);
 
     for (PLIST_ENTRY entry = g_IoSpaceMappingsList.Flink; entry != &g_IoSpaceMappingsList; entry = entry->Flink) {
         auto curr = CONTAINING_RECORD(entry, IOSPACE_MAPPING_ENTRY, ListEntry);
-        if (curr->UserAddress == MappedUserAddress && curr->OwnerProcess == PsGetCurrentProcess()) {
+        if (curr->MappedUserAddress == MappedUserAddress && curr->OwnerProcess == PsGetCurrentProcess()) {
             RemoveEntryList(&curr->ListEntry);
-            found = curr;
-            break;
+            MmUnmapLockedPages(curr->UserBaseAddress, curr->Mdl);
+            IoFreeMdl(curr->Mdl);
+            MmUnmapIoSpace(curr->KernelBaseAddress, curr->MappedSize);
+            ExFreePoolWithTag(curr, 'oiMK');
+            return STATUS_SUCCESS;
         }
     }
 
-    KeReleaseSpinLock(&g_IoSpaceMappingsLock, oldIrql);
-
-    if (!found) return STATUS_NOT_FOUND;
-
-    MmUnmapLockedPages(found->UserAddress, found->Mdl);
-    IoFreeMdl(found->Mdl);
-    MmUnmapIoSpace(found->KernelAddress, found->Size);
-    ExFreePoolWithTag(found, 'oiMK');
-    return STATUS_SUCCESS;
+    return STATUS_NOT_FOUND;
 }
 
 // -------------------------------------------------------------------------
-// 13. Map or Re-Map Physical Memory via MmMapIoSpace (Supports All 3 Cache Types)
+// 13. Map or Re-Map Physical Memory via MmMapIoSpace (Sub-Page Aligned)
 // -------------------------------------------------------------------------
 NTSTATUS MapOrRemapIoSpaceToUser(PMAP_IOSPACE_REQUEST Req) {
     if (!Req || Req->Size == 0 || Req->Size > MAXULONG) return STATUS_INVALID_PARAMETER;
-    EnsureIoSpaceListInit();
 
     MEMORY_CACHING_TYPE cacheType;
     NTSTATUS status = ParseCacheType(Req->CacheType, &cacheType);
     if (!NT_SUCCESS(status)) return status;
 
-    // Re-Map support: tear down previous mapping if caller supplied PreviousUserAddress
     if (Req->PreviousUserAddress != 0) {
         status = UnmapIoSpaceFromUser((PVOID)Req->PreviousUserAddress);
         if (!NT_SUCCESS(status)) return status;
     }
 
-    PHYSICAL_ADDRESS physAddr = { 0 };
-    physAddr.QuadPart = (LONGLONG)Req->PhysicalAddress;
+    const ULONGLONG pageMask = ~((ULONGLONG)PAGE_SIZE - 1);
+    const ULONGLONG pageOffset = Req->PhysicalAddress & ((ULONGLONG)PAGE_SIZE - 1);
+    const ULONGLONG alignedPA = Req->PhysicalAddress & pageMask;
 
-    PVOID kernelVa = MmMapIoSpace(physAddr, (SIZE_T)Req->Size, cacheType);
-    if (!kernelVa) {
+    if (pageOffset + Req->Size > MAXULONG) return STATUS_INVALID_PARAMETER;
+    const SIZE_T spanSize = (SIZE_T)(pageOffset + Req->Size);
+
+    PHYSICAL_ADDRESS physAddr = { 0 };
+    physAddr.QuadPart = (LONGLONG)alignedPA;
+
+    PVOID kernelBaseVa = MmMapIoSpace(physAddr, spanSize, cacheType);
+    if (!kernelBaseVa) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    PMDL mdl = IoAllocateMdl(kernelVa, (ULONG)Req->Size, FALSE, FALSE, nullptr);
+    PMDL mdl = IoAllocateMdl(kernelBaseVa, (ULONG)spanSize, FALSE, FALSE, nullptr);
     if (!mdl) {
-        MmUnmapIoSpace(kernelVa, (SIZE_T)Req->Size);
+        MmUnmapIoSpace(kernelBaseVa, spanSize);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     MmBuildMdlForNonPagedPool(mdl);
 
-    PVOID userVa = nullptr;
+    PVOID userBaseVa = nullptr;
     __try {
-        userVa = MmMapLockedPagesSpecifyCache(
+        userBaseVa = MmMapLockedPagesSpecifyCache(
             mdl,
             UserMode,
             cacheType,
@@ -764,36 +751,36 @@ NTSTATUS MapOrRemapIoSpaceToUser(PMAP_IOSPACE_REQUEST Req) {
         );
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
-        userVa = nullptr;
+        userBaseVa = nullptr;
         status = GetExceptionCode();
     }
 
-    if (!userVa) {
+    if (!userBaseVa) {
         IoFreeMdl(mdl);
-        MmUnmapIoSpace(kernelVa, (SIZE_T)Req->Size);
+        MmUnmapIoSpace(kernelBaseVa, spanSize);
         return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
     }
 
     auto record = (PIOSPACE_MAPPING_ENTRY)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(IOSPACE_MAPPING_ENTRY), 'oiMK');
     if (!record) {
-        MmUnmapLockedPages(userVa, mdl);
+        MmUnmapLockedPages(userBaseVa, mdl);
         IoFreeMdl(mdl);
-        MmUnmapIoSpace(kernelVa, (SIZE_T)Req->Size);
+        MmUnmapIoSpace(kernelBaseVa, spanSize);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    PVOID exactUserVa = (PUCHAR)userBaseVa + pageOffset;
+
     record->OwnerProcess = PsGetCurrentProcess();
-    record->UserAddress = userVa;
-    record->KernelAddress = kernelVa;
+    record->MappedUserAddress = exactUserVa;
+    record->UserBaseAddress = userBaseVa;
+    record->KernelBaseAddress = kernelBaseVa;
     record->Mdl = mdl;
-    record->Size = (SIZE_T)Req->Size;
+    record->MappedSize = spanSize;
 
-    KIRQL oldIrql;
-    KeAcquireSpinLock(&g_IoSpaceMappingsLock, &oldIrql);
     InsertTailList(&g_IoSpaceMappingsList, &record->ListEntry);
-    KeReleaseSpinLock(&g_IoSpaceMappingsLock, oldIrql);
 
-    Req->MappedUserAddress = (ULONGLONG)userVa;
+    Req->MappedUserAddress = (ULONGLONG)exactUserVa;
     return STATUS_SUCCESS;
 }
 
@@ -812,7 +799,6 @@ NTSTATUS ReadPhysicalMemoryBuffer(PPHYS_MEM_IO_REQUEST Req) {
 
     Req->BytesTransferred = 0;
 
-    // Align down to 4 KB page boundary and expand read span to cover intra-page offset
     const ULONGLONG pageMask = ~((ULONGLONG)PAGE_SIZE - 1);
     const ULONGLONG pageOffset = Req->PhysicalAddress & ((ULONGLONG)PAGE_SIZE - 1);
     const ULONGLONG alignedPA = Req->PhysicalAddress & pageMask;
@@ -823,7 +809,6 @@ NTSTATUS ReadPhysicalMemoryBuffer(PPHYS_MEM_IO_REQUEST Req) {
 
     const SIZE_T spanSize = (SIZE_T)(pageOffset + Req->Size);
 
-    // Option 1: MmCopyMemory on page-aligned RAM span, then skip to pageOffset
     if (Req->UseMmCopyMemory != 0) {
         PVOID kBuf = ExAllocatePool2(POOL_FLAG_NON_PAGED, spanSize, 'prMK');
         if (!kBuf) return STATUS_INSUFFICIENT_RESOURCES;
@@ -849,10 +834,8 @@ NTSTATUS ReadPhysicalMemoryBuffer(PPHYS_MEM_IO_REQUEST Req) {
             return status;
         }
         ExFreePoolWithTag(kBuf, 'prMK');
-        // Fall through to MmMapIoSpace if target is MMIO rather than system RAM
     }
 
-    // Option 2: MmMapIoSpace on page-aligned span + skip to pageOffset
     PHYSICAL_ADDRESS physAddr = { 0 };
     physAddr.QuadPart = (LONGLONG)alignedPA;
 
@@ -886,7 +869,6 @@ NTSTATUS WritePhysicalMemoryBuffer(PPHYS_MEM_IO_REQUEST Req) {
 
     Req->BytesTransferred = 0;
 
-    // Align down to 4 KB page boundary and expand mapping size to cover intra-page offset
     const ULONGLONG pageMask = ~((ULONGLONG)PAGE_SIZE - 1);
     const ULONGLONG pageOffset = Req->PhysicalAddress & ((ULONGLONG)PAGE_SIZE - 1);
     const ULONGLONG alignedPA = Req->PhysicalAddress & pageMask;
@@ -990,6 +972,7 @@ NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             status = STATUS_BUFFER_TOO_SMALL;
         }
         break;
+
     case IOCTL_READ_AND_ALLOC_VA:
         if (inLen >= sizeof(READ_VA_REQUEST) && outLen >= sizeof(READ_VA_REQUEST)) {
             auto req = (PREAD_VA_REQUEST)sysBuf;
@@ -1166,7 +1149,7 @@ NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     case IOCTL_GET_KERNEL_MODULE:
         if (inLen >= sizeof(KERNEL_MODULE_REQUEST) && outLen >= sizeof(KERNEL_MODULE_REQUEST)) {
             auto req = (PKERNEL_MODULE_REQUEST)sysBuf;
-            req->ModuleName[sizeof(req->ModuleName) - 1] = '\0'; // Guarantee null-termination
+            req->ModuleName[sizeof(req->ModuleName) - 1] = '\0';
             ULONGLONG base = 0;
             ULONG size = 0;
             status = GetKernelModuleInfo(req->ModuleName, &base, &size);
@@ -1237,6 +1220,8 @@ void DriverUnload(PDRIVER_OBJECT DriverObject) {
 
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     UNREFERENCED_PARAMETER(RegistryPath);
+
+    InitializeListHead(&g_IoSpaceMappingsList);
 
     UNICODE_STRING routineName = RTL_CONSTANT_STRING(L"MmCopyVirtualMemory");
     g_MmCopyVirtualMemory = (fnMmCopyVirtualMemory)MmGetSystemRoutineAddress(&routineName);

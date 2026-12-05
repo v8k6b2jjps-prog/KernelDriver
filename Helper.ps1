@@ -686,13 +686,13 @@ Clear-Host
 Write-Host
 
 # Map driver first ...
-# Invoke-Driver -DriverPath 'C:\Users\Administrator\Desktop\KernelHelper\x64\Release\KernelHelper.sys' -DeviceName KernelHelper
+# Invoke-Driver -DriverPath 'D:\Working Project\KernelHelper.sys' -DeviceName KernelHelper
 
 # ---------------------------------------------------------------------------
 # Configuration & Handle Validation
 # ---------------------------------------------------------------------------
 
-$hFile        = [IntPtr]5692L   # Update to current session's open handle
+$hFile        = [IntPtr]5876L   # Update to current session's open handle
 $psTerminate  = 7373820         # Verify RVA matches current ntoskrnl.exe build
 
 Assert-KernelHandle -Handle $hFile
@@ -783,3 +783,4 @@ $ptValue   = [System.BitConverter]::ToInt64($ptBytes, 0)
 
 Write-Host ("  [+] Read VA / PA   : VA 0x{0:X16} = {1} | PA 0x{2:X} = {3}" -f $va, $vaValue, $paInfo.PhysicalAddress, $paValue)
 Write-Host ("  [+] Page Walk      : CR3 0x{0:X} | Page {1} | PA 0x{2:X} = {3}" -f $ptInfo.CR3, $ptInfo.PageSize, $ptInfo.PhysicalAddress, $ptValue)
+Write-Host

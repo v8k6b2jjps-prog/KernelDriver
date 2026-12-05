@@ -30,6 +30,5 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="packages.config" />
-    <None Include="Helper.ps1" />
   </ItemGroup>
 </Project>
