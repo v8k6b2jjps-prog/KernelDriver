@@ -535,8 +535,17 @@ NTSTATUS WriteUserBufferToKernelVa(PVOID TargetVA, PVOID SourceUserBuffer, SIZE_
             break;
         }
 
-        RtlCopyMemory((PUCHAR)mappedPage + pageOffset, srcBuf, chunk);
-        MmUnmapIoSpace(mappedPage, PAGE_SIZE);
+		__try {
+			RtlCopyMemory((PUCHAR)mappedPage + pageOffset, srcBuf, chunk);
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER) {
+			status = GetExceptionCode();
+		}
+
+		MmUnmapIoSpace(mappedPage, PAGE_SIZE);
+		if (!NT_SUCCESS(status)) {
+			break;
+		}
 
         dstVa += chunk;
         srcBuf += chunk;
