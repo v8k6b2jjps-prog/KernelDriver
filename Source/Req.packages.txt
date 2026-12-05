@@ -1,0 +1,3 @@
+Microsoft.Windows.WDK.x64.10.0.28000.3231
+Microsoft.Windows.SDK.CPP.x64.10.0.28000.1721
+Microsoft.Windows.SDK.CPP.10.0.28000.1721
