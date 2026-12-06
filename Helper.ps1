@@ -26,7 +26,7 @@ function Get-KernelModuleInfo {
             [Marshal]::Copy($nameBytes, 0, $inOutPtr, $copyLen)
         }
 
-        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222030 -InOutPtr $inOutPtr -InputSize 272 -OutputSize 272
+        $status = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x222030 -InOutPtr $inOutPtr -InputSize 272 -OutputSize 272
         [PSCustomObject]@{
             ModuleName = $ModuleName
             ImageBase  = [Int64][Marshal]::ReadInt64($inOutPtr, 256)
@@ -51,7 +51,7 @@ function Convert-VirtualToPhysicalAddress {
 
     $inOutPtr = New-IntPtr -Size 24 -TypeSize ([Int32], [Int32], [Int64], [Int64]) -Values ($ProcessId, $LockPage, $VirtualAddress, 0)
     try {
-        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222024 -InOutPtr $inOutPtr -InputSize 24 -OutputSize 24
+        $status = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x222024 -InOutPtr $inOutPtr -InputSize 24 -OutputSize 24
         $pa     = [Int64][Marshal]::ReadInt64($inOutPtr, 16)
 
         [PSCustomObject]@{
@@ -91,7 +91,7 @@ function Invoke-KernelFunctionAtVa {
             [Marshal]::WriteInt64($inOutPtr, 16 + ($i * 8), $val)
         }
 
-        $status  = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222034 -InOutPtr $inOutPtr -InputSize 120 -OutputSize 120
+        $status  = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x222034 -InOutPtr $inOutPtr -InputSize 120 -OutputSize 120
         $callRet = [Int64][Marshal]::ReadInt64($inOutPtr, 112)
 
         [PSCustomObject]@{
@@ -145,7 +145,7 @@ function Resolve-PageTableWalk {
         [Marshal]::WriteInt32($inOutPtr, 0, $ProcessID)
         [Marshal]::WriteInt64($inOutPtr, 8, $vaInt64)
 
-        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x22203C -InOutPtr $inOutPtr -InputSize 80 -OutputSize 80
+        $status = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x22203C -InOutPtr $inOutPtr -InputSize 80 -OutputSize 80
 
         $pageSizeBytes = [Marshal]::ReadInt32($inOutPtr, 4)
         $failedCode    = [Marshal]::ReadInt32($inOutPtr, 72)
@@ -199,7 +199,7 @@ function Invoke-Cpuid {
         [Marshal]::WriteInt32($inOutPtr, 0, $FunctionId)
         [Marshal]::WriteInt32($inOutPtr, 4, $SubFunctionId)
 
-        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x22205C -InOutPtr $inOutPtr -InputSize 24 -OutputSize 24
+        $status = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x22205C -InOutPtr $inOutPtr -InputSize 24 -OutputSize 24
 
         [PSCustomObject]@{
             FunctionId    = $FunctionId
@@ -240,7 +240,7 @@ function Read-ProcessMemory {
         0
     )
     try {
-        $status    = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222018 -InOutPtr $inOutPtr -InputSize 40 -OutputSize 40
+        $status    = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x222018 -InOutPtr $inOutPtr -InputSize 40 -OutputSize 40
         $bytesRead = [Int64][Marshal]::ReadInt64($inOutPtr, 32)
         $copied    = @()
 
@@ -287,7 +287,7 @@ function Write-ProcessMemory {
     )
     try {
         [Marshal]::Copy($Bytes, 0, $srcBuf, $Bytes.Length)
-        $status       = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222050 -InOutPtr $inOutPtr -InputSize 40 -OutputSize 40
+        $status       = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x222050 -InOutPtr $inOutPtr -InputSize 40 -OutputSize 40
         $bytesWritten = [Int64][Marshal]::ReadInt64($inOutPtr, 32)
 
         [PSCustomObject]@{
@@ -314,7 +314,7 @@ function Stop-TargetProcess {
 
     $inOutPtr = New-IntPtr -Size 8 -TypeSize ([Int32], [Int32]) -Values ($ProcessId, $ExitStatus)
     try {
-        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222014 -InOutPtr $inOutPtr -InputSize 8 -OutputSize 0
+        $status = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x222014 -InOutPtr $inOutPtr -InputSize 8 -OutputSize 0
         [PSCustomObject]@{
             ProcessId  = $ProcessId
             ExitStatus = $ExitStatus
@@ -336,7 +336,7 @@ function Get-ProcessEprocess {
 
     $inOutPtr = New-IntPtr -Size 16 -TypeSize ([Int32], [Int32], [Int64]) -Values ($ProcessId, 0, 0)
     try {
-        $status   = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222038 -InOutPtr $inOutPtr -InputSize 16 -OutputSize 16
+        $status   = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x222038 -InOutPtr $inOutPtr -InputSize 16 -OutputSize 16
         $eprocess = [Int64][Marshal]::ReadInt64($inOutPtr, 8)
 
         [PSCustomObject]@{
@@ -473,7 +473,7 @@ function Read-IoPort {
 
     $inOutPtr = New-IntPtr -Size 8 -TypeSize ([Int16], [Byte], [Byte], [Int32]) -Values ($Port, $Width, 0, 0)
     try {
-        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x22201C -InOutPtr $inOutPtr -InputSize 8 -OutputSize 8
+        $status = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x22201C -InOutPtr $inOutPtr -InputSize 8 -OutputSize 8
         $val    = [Int32][Marshal]::ReadInt32($inOutPtr, 4)
 
         [PSCustomObject]@{
@@ -500,7 +500,7 @@ function Write-IoPort {
 
     $inOutPtr = New-IntPtr -Size 8 -TypeSize ([Int16], [Byte], [Byte], [Int32]) -Values ($Port, $Width, 0, $Value)
     try {
-        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222020 -InOutPtr $inOutPtr -InputSize 8 -OutputSize 0
+        $status = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x222020 -InOutPtr $inOutPtr -InputSize 8 -OutputSize 0
         [PSCustomObject]@{
             Port   = $Port
             Width  = $Width
@@ -524,7 +524,7 @@ function Read-CpuMsr {
 
     $inOutPtr = New-IntPtr -Size 16 -TypeSize ([Int32], [Int32], [Int64]) -Values ($MsrIndex, $CoreIndex, 0)
     try {
-        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222028 -InOutPtr $inOutPtr -InputSize 16 -OutputSize 16
+        $status = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x222028 -InOutPtr $inOutPtr -InputSize 16 -OutputSize 16
         $val    = [Int64][Marshal]::ReadInt64($inOutPtr, 8)
 
         [PSCustomObject]@{
@@ -551,7 +551,7 @@ function Write-CpuMsr {
 
     $inOutPtr = New-IntPtr -Size 16 -TypeSize ([Int32], [Int32], [Int64]) -Values ($MsrIndex, $CoreIndex, $Value)
     try {
-        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x22202C -InOutPtr $inOutPtr -InputSize 16 -OutputSize 0
+        $status = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x22202C -InOutPtr $inOutPtr -InputSize 16 -OutputSize 0
         [PSCustomObject]@{
             MsrIndex  = $MsrIndex
             CoreIndex = $CoreIndex
@@ -578,7 +578,7 @@ function Map-PhysicalMemoryView {
 
     $inOutPtr = New-IntPtr -Size 24 -TypeSize ([Int64], [Int64], [Int64]) -Values ($PhysicalAddress, $Size, 0)
     try {
-        $status    = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x22200C -InOutPtr $inOutPtr -InputSize 24 -OutputSize 24
+        $status    = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x22200C -InOutPtr $inOutPtr -InputSize 24 -OutputSize 24
         $mappedPtr = [Marshal]::ReadIntPtr($inOutPtr, 16)
 
         [PSCustomObject]@{
@@ -601,7 +601,7 @@ function Unmap-PhysicalMemoryView {
 
     $unmapPtr = New-IntPtr -Size 8 -TypeSize ([Int64]) -Values ([Int64]$MappedUserAddress.ToInt64())
     try {
-        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222010 -InOutPtr $unmapPtr -InputSize 8 -OutputSize 0
+        $status = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x222010 -InOutPtr $unmapPtr -InputSize 8 -OutputSize 0
         [PSCustomObject]@{
             MappedUserAddress = $MappedUserAddress
             Status            = $status
@@ -641,7 +641,7 @@ function Map-IoSpaceView {
         [Marshal]::WriteInt64($inOutPtr, 32, $PreviousSize)
         [Marshal]::WriteInt64($inOutPtr, 40, 0)
 
-        $status    = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222040 -InOutPtr $inOutPtr -InputSize 48 -OutputSize 48
+        $status    = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x222040 -InOutPtr $inOutPtr -InputSize 48 -OutputSize 48
         $mappedPtr = [Marshal]::ReadIntPtr($inOutPtr, 40)
 
         [PSCustomObject]@{
@@ -666,7 +666,7 @@ function Unmap-IoSpaceView {
 
     $inOutPtr = New-IntPtr -Size 16 -TypeSize ([Int64], [Int64]) -Values ([Int64]$MappedUserAddress.ToInt64(), $Size)
     try {
-        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222044 -InOutPtr $inOutPtr -InputSize 16 -OutputSize 0
+        $status = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x222044 -InOutPtr $inOutPtr -InputSize 16 -OutputSize 0
         [PSCustomObject]@{
             MappedUserAddress = $MappedUserAddress
             Status            = $status
@@ -698,7 +698,7 @@ function New-KernelPoolAlloc {
         # Reserved at offset 12 = 0
         # KernelAddress output at offset 16
 
-        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222060 -InOutPtr $inOutPtr -InputSize 24 -OutputSize 24
+        $status = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x222060 -InOutPtr $inOutPtr -InputSize 24 -OutputSize 24
 
         $kernelAddr = [Marshal]::ReadInt64($inOutPtr, 16)
 
@@ -729,7 +729,7 @@ function Free-KernelPoolAlloc {
         [Marshal]::WriteInt64($inOutPtr, 0, $KernelAddress)       # KernelAddress (offset 0)
         [Marshal]::WriteInt32($inOutPtr, 8, [Int32]$tagVal)       # PoolTag (offset 8)
 
-        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222064 -InOutPtr $inOutPtr -InputSize 16 -OutputSize 0
+        $status = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x222064 -InOutPtr $inOutPtr -InputSize 16 -OutputSize 0
 
         [PSCustomObject]@{
             KernelAddress = $KernelAddress
@@ -757,7 +757,7 @@ function Read-KernelVaToUserAlloc {
 
     $inOutPtr = New-IntPtr -Size 24 -TypeSize ([Int64], [Int64], [Int64]) -Values ($TargetVA, $Size, 0)
     try {
-        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222004 -InOutPtr $inOutPtr -InputSize 24 -OutputSize 24
+        $status = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x222004 -InOutPtr $inOutPtr -InputSize 24 -OutputSize 24
         $allocPtr = [Marshal]::ReadIntPtr($inOutPtr, 16)
 
         if ($allocPtr -ne [IntPtr]::Zero -and $HexView) {
@@ -798,7 +798,7 @@ function Write-KernelVaMemory {
     )
     try {
         [Marshal]::Copy($Bytes, 0, $srcBufPtr, $Bytes.Length)
-        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222008 -InOutPtr $inOutPtr -InputSize 24 -OutputSize 0
+        $status = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x222008 -InOutPtr $inOutPtr -InputSize 24 -OutputSize 0
 
         [PSCustomObject]@{
             TargetVA     = $TargetVA
@@ -846,7 +846,7 @@ function Read-PhysicalMemory {
         [Marshal]::WriteInt32($inOutPtr, 28, $(if ($UseMmCopyMemory) { 1 } else { 0 }))
         [Marshal]::WriteInt64($inOutPtr, 32, 0)
 
-        $status    = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222048 -InOutPtr $inOutPtr -InputSize 40 -OutputSize 40
+        $status    = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x222048 -InOutPtr $inOutPtr -InputSize 40 -OutputSize 40
         $bytesRead = [Int64][Marshal]::ReadInt64($inOutPtr, 32)
         $copied    = @()
 
@@ -903,7 +903,7 @@ function Write-PhysicalMemory {
         [Marshal]::WriteInt32($inOutPtr, 28, 0)
         [Marshal]::WriteInt64($inOutPtr, 32, 0)
 
-        $status       = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x22204C -InOutPtr $inOutPtr -InputSize 40 -OutputSize 40
+        $status       = Invoke-IoctlCall -Mode 1 -FileHandle $Handle -IoCtrlCode 0x22204C -InOutPtr $inOutPtr -InputSize 40 -OutputSize 40
         $bytesWritten = [Int64][Marshal]::ReadInt64($inOutPtr, 32)
 
         [PSCustomObject]@{
@@ -915,72 +915,6 @@ function Write-PhysicalMemory {
     }
     finally {
         Free-IntPtr $srcBuf -Method Auto
-        Free-IntPtr $inOutPtr -Method Auto
-    }
-}
-#endregion
-
-#region Driver
-# IOCTL_MAP_DRIVER (0x815 -> 0x222054) | Size: 32 bytes
-function Load-MappedDriver {
-    param(
-        [Parameter(Mandatory)][IntPtr]$Handle,
-        [Parameter(Mandatory)][string]$DriverPath
-    )
-    Assert-KernelHandle $Handle
-    if (-not (Test-Path $DriverPath)) { throw "File not found: $DriverPath" }
-
-    $peBytes = [IO.File]::ReadAllBytes($DriverPath)
-    if ($peBytes.Length -lt 64) { throw "File too small to be a valid PE." }
-
-    $peBuf = New-IntPtr -Size $peBytes.Length
-    $inOutPtr = New-IntPtr -Size 32
-    try {
-        [Marshal]::Copy($peBytes, 0, $peBuf, $peBytes.Length)
-
-        [Marshal]::WriteInt64($inOutPtr, 0,  [Int64]$peBuf.ToInt64())
-        [Marshal]::WriteInt64($inOutPtr, 8,  [Int64]$peBytes.Length)
-        [Marshal]::WriteInt64($inOutPtr, 16, 0)  # MappedBaseVA out
-        [Marshal]::WriteInt64($inOutPtr, 24, 0)  # EntryPointVA out (packed with EntryPointResult)
-
-        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222054 -InOutPtr $inOutPtr -InputSize 32 -OutputSize 32
-
-        $mappedBase    = [Int64][Marshal]::ReadInt64($inOutPtr, 16)
-        $entryPointVA  = [Int64][Marshal]::ReadInt64($inOutPtr, 24)
-        $entryResult   = [Int32][Marshal]::ReadInt32($inOutPtr, 32 - 8)  # offset 24 is EntryPointVA(8) then EntryPointResult(4)
-
-        [PSCustomObject]@{
-            DriverPath       = $DriverPath
-            PeSize           = $peBytes.Length
-            MappedBaseVA     = $mappedBase
-            EntryPointVA     = $entryPointVA
-            EntryPointResult = ('0x{0:X8}' -f [Int32]$entryResult)
-            Status           = $status
-        }
-    }
-    finally {
-        Free-IntPtr $peBuf -Method Auto
-        Free-IntPtr $inOutPtr -Method Auto
-    }
-}
-
-# IOCTL_UNMAP_DRIVER (0x816 -> 0x222058) | Size: 16 bytes
-function Unload-MappedDriver {
-    param(
-        [Parameter(Mandatory)][IntPtr]$Handle,
-        [Parameter(Mandatory)][Int64]$MappedBaseVA
-    )
-    Assert-KernelHandle $Handle
-
-    $inOutPtr = New-IntPtr -Size 16 -TypeSize ([Int64], [Int64]) -Values ($MappedBaseVA, 0)
-    try {
-        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222058 -InOutPtr $inOutPtr -InputSize 16 -OutputSize 0
-        [PSCustomObject]@{
-            MappedBaseVA = $MappedBaseVA
-            Status       = $status
-        }
-    }
-    finally {
         Free-IntPtr $inOutPtr -Method Auto
     }
 }
@@ -1005,7 +939,9 @@ Invoke-SeValidateImageHeaderHook -Remove
 Assert-KernelHandle -Handle $hFile
 Write-Host
 
-#Free-IntPtr $hFile -Method NtHandle
+# Do ,,, what you want
+
+Free-IntPtr $hFile -Method NtHandle
 
 <#
 $psTerminate  = 7373820 # From PDB, Windows 10.0.19044.7846
