@@ -66,13 +66,6 @@ All IOCTLs: `FILE_DEVICE_UNKNOWN` · `METHOD_BUFFERED` · `FILE_ANY_ACCESS`
 | `0x80E` | `IOCTL_GET_EPROCESS` | `Get-ProcessEprocess` | Resolve PID → `EPROCESS` pointer via `PsLookupProcessByProcessId` |
 | `0x805` | `IOCTL_TERMINATE_PROCESS` | `Stop-TargetProcess` | Kernel-level process kill via `ObOpenObjectByPointer` → `ZwTerminateProcess` |
 
-### Driver Mapping
-
-| Code | IOCTL | PowerShell | What it does |
-|:---:|:--|:--|:--|
-| `0x815` | `IOCTL_MAP_DRIVER` | `Load-MappedDriver` | Manual-map a `.sys` PE into kernel pool — relocations, imports, entry point call |
-| `0x816` | `IOCTL_UNMAP_DRIVER` | `Unload-MappedDriver` | Unload a previously mapped driver |
-
 ### Kernel Pool
 
 | Code | IOCTL | PowerShell | What it does |
@@ -88,6 +81,7 @@ These functions don't use a dedicated IOCTL — they compose existing primitives
 
 | Function | Description |
 |:--|:--|
+| `Map-Driver` | Maps an unsigned driver into kernel, based on origional idea from kdmapper.cpp & use modern logic |
 | `Find-PsProtectionOffset` | Build-number lookup table for the `PS_PROTECTION` offset in `EPROCESS` (supports 10240 → 26100+) |
 | `Get-ProcessProtection` | Read current protection — returns Signer name, Type (None / PPL / PP), raw byte |
 | `Set-ProcessProtection` | Write new protection — ValidateSet tab-completion for Signer and Type, blocks PID ≤ 4 |
