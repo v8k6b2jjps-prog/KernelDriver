@@ -197,6 +197,189 @@ Write-Host ("  [+] Read VA / PA   : VA 0x{0:X16} = {1} | PA 0x{2:X} = {3}" -f $v
 Write-Host ("  [+] Page Walk      : CR3 0x{0:X} | Page {1} | PA 0x{2:X} = {3}" -f $ptInfo.CR3, $ptInfo.PageSize, $ptInfo.PhysicalAddress, $ptValue)
 Write-Host
 
+# ---------------------------------------------------------------------------
+# Cpu Msr Test
+# ---------------------------------------------------------------------------
+
+function Fmt($val) { '0x' + ([Int64]$val).ToString('X16') }
+
+# Vendor String (leaf 0)
+$leaf0 = Invoke-Cpuid -Handle $hFile -FunctionId 0
+$maxLeaf = $leaf0.EAX
+
+$vendorBytes = [byte[]]::new(12)
+[BitConverter]::GetBytes([Int32]$leaf0.EBX).CopyTo($vendorBytes, 0)
+[BitConverter]::GetBytes([Int32]$leaf0.EDX).CopyTo($vendorBytes, 4)
+[BitConverter]::GetBytes([Int32]$leaf0.ECX).CopyTo($vendorBytes, 8)
+$vendor = [Text.Encoding]::ASCII.GetString($vendorBytes)
+
+# Brand String (leaves 0x80000002..0x80000004)
+$brandBytes = [byte[]]::new(48)
+for ($i = 0; $i -lt 3; $i++) {
+    $leaf = Invoke-Cpuid -Handle $hFile -FunctionId (0x80000002 + $i)
+    [BitConverter]::GetBytes([Int32]$leaf.EAX).CopyTo($brandBytes, $i * 16 + 0)
+    [BitConverter]::GetBytes([Int32]$leaf.EBX).CopyTo($brandBytes, $i * 16 + 4)
+    [BitConverter]::GetBytes([Int32]$leaf.ECX).CopyTo($brandBytes, $i * 16 + 8)
+    [BitConverter]::GetBytes([Int32]$leaf.EDX).CopyTo($brandBytes, $i * 16 + 12)
+}
+$brand = [Text.Encoding]::ASCII.GetString($brandBytes).Trim("`0").Trim()
+
+# Signature (leaf 1) — Family / Model / Stepping
+$leaf1   = Invoke-Cpuid -Handle $hFile -FunctionId 1
+$eax     = [Int32]$leaf1.EAX
+$stepping = $eax -band 0xF
+$baseModel  = ($eax -shr 4) -band 0xF
+$baseFamily = ($eax -shr 8) -band 0xF
+$extModel   = ($eax -shr 16) -band 0xF
+$extFamily  = ($eax -shr 20) -band 0xFF
+
+$family = if ($baseFamily -eq 0xF) { $baseFamily + $extFamily } else { $baseFamily }
+$model  = if ($baseFamily -in @(0x6, 0xF)) { ($extModel -shl 4) + $baseModel } else { $baseModel }
+
+# Feature Flags (leaf 1)
+$edx = [Int32]$leaf1.EDX
+$ecx = [Int32]$leaf1.ECX
+$features = @()
+if ($edx -band (1 -shl 25)) { $features += 'SSE' }
+if ($edx -band (1 -shl 26)) { $features += 'SSE2' }
+if ($ecx -band (1 -shl  0)) { $features += 'SSE3' }
+if ($ecx -band (1 -shl  9)) { $features += 'SSSE3' }
+if ($ecx -band (1 -shl 19)) { $features += 'SSE4.1' }
+if ($ecx -band (1 -shl 20)) { $features += 'SSE4.2' }
+if ($ecx -band (1 -shl 28)) { $features += 'AVX' }
+if ($ecx -band (1 -shl 25)) { $features += 'AES-NI' }
+if ($ecx -band (1 -shl  5)) { $features += 'VMX' }
+if ($edx -band (1 -shl  4)) { $features += 'TSC' }
+if ($edx -band (1 -shl 23)) { $features += 'MMX' }
+
+# Extended Features (leaf 7, sub-leaf 0)
+$leaf7 = Invoke-Cpuid -Handle $hFile -FunctionId 7 -SubFunctionId 0
+$ebx7  = [Int32]$leaf7.EBX
+if ($ebx7 -band (1 -shl  5)) { $features += 'AVX2' }
+if ($ebx7 -band (1 -shl 16)) { $features += 'AVX-512F' }
+
+# Core / Thread Count (leaf 1)
+$logicalPerPkg = ($leaf1.EBX -shr 16) -band 0xFF
+
+
+# Print
+Write-Host
+Write-Host "  [+] CPU Vendor     : $vendor"
+Write-Host "  [+] CPU Brand      : $brand"
+Write-Host "  [+] Family/Model   : Family $family, Model $model, Stepping $stepping"
+Write-Host "  [+] Max CPUID Leaf : 0x$($maxLeaf.ToString('X'))"
+Write-Host "  [+] Logical CPUs   : $logicalPerPkg (per package)"
+Write-Host "  [+] Features       : $($features -join ', ')"
+Write-Host
+
+Write-Host "`n=== CPU System Table MSRs ===" -ForegroundColor Cyan
+
+$lstar = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000082
+Write-Host "[+] LSTAR (SYSCALL RIP)    : $(Fmt $lstar.Value)"
+
+$star  = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000081
+Write-Host "[+] STAR  (SYSCALL CS/SS)  : $(Fmt $star.Value)"
+
+$cstar = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000083
+Write-Host "[+] CSTAR (SYSCALL32 RIP)  : $(Fmt $cstar.Value)"
+
+$sfmask = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000084
+Write-Host "[+] FMASK (SYSCALL RFLAGS) : $(Fmt $sfmask.Value)"
+
+$gsBase  = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000101
+Write-Host "`n[+] GS_BASE (kernel KPCR)  : $(Fmt $gsBase.Value)"
+
+$kgsBase = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000102
+Write-Host "[+] KERNEL_GS_BASE (swap)  : $(Fmt $kgsBase.Value)"
+
+$fsBase  = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000100
+Write-Host "[+] FS_BASE                : $(Fmt $fsBase.Value)"
+
+$sysCs  = Read-CpuMsr -Handle $hFile -MsrIndex 0x174
+$sysEsp = Read-CpuMsr -Handle $hFile -MsrIndex 0x175
+$sysEip = Read-CpuMsr -Handle $hFile -MsrIndex 0x176
+Write-Host "`n[+] SYSENTER_CS            : $(Fmt $sysCs.Value)"
+Write-Host "[+] SYSENTER_ESP           : $(Fmt $sysEsp.Value)"
+Write-Host "[+] SYSENTER_EIP           : $(Fmt $sysEip.Value)"
+
+$efer = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000080
+Write-Host "`n[+] EFER                   : $(Fmt $efer.Value)"
+Write-Host "    SYSCALL (SCE)          : $($efer.Value -band 1)"
+Write-Host "    Long Mode (LME)        : $(($efer.Value -shr 8) -band 1)"
+Write-Host "    Long Mode Active       : $(($efer.Value -shr 10) -band 1)"
+Write-Host "    NX Enable              : $(($efer.Value -shr 11) -band 1)"
+
+# 1. Get KPCR from GS_BASE
+$gs = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000101
+Write-Host "[+] KPCR (GS_BASE): $(Fmt $gs.Value)"
+
+# 2. Read IdtBase from KPCR+0x38
+$idtResult = Read-KernelVaToUserAlloc -Handle $hFile -TargetVA ([IntPtr]::Add($gs.Value, 0x38)) -Size 8
+$idtBase = [Int64][Marshal]::ReadInt64($idtResult.AllocatedUserPtr, 0)
+Write-Host "[+] IDT Base      : $(Fmt $idtBase)`n"
+
+# 3. Also read GDT and TSS while we're here
+$gdtResult = Read-KernelVaToUserAlloc -Handle $hFile -TargetVA ([IntPtr]::Add($gs.Value, 0x40)) -Size 8
+$gdtBase = [Int64][Marshal]::ReadInt64($gdtResult.AllocatedUserPtr, 0)
+Write-Host "[+] GDT Base      : $(Fmt $gdtBase)"
+
+$tssResult = Read-KernelVaToUserAlloc -Handle $hFile -TargetVA ([IntPtr]::Add($gs.Value, 0x48)) -Size 8
+$tssBase = [Int64][Marshal]::ReadInt64($tssResult.AllocatedUserPtr, 0)
+Write-Host "[+] TSS Base      : $(Fmt $tssBase)`n"
+
+# 4. Parse IDT entries (each = 16 bytes)
+$names = @{
+    0x00 = '#DE Divide Error'
+    0x01 = '#DB Debug'
+    0x02 = 'NMI'
+    0x03 = '#BP Breakpoint'
+    0x04 = '#OF Overflow'
+    0x05 = '#BR Bound Range'
+    0x06 = '#UD Invalid Opcode'
+    0x07 = '#NM Device N/A'
+    0x08 = '#DF Double Fault'
+    0x0A = '#TS Invalid TSS'
+    0x0B = '#NP Segment Not Present'
+    0x0C = '#SS Stack Fault'
+    0x0D = '#GP General Protection'
+    0x0E = '#PF Page Fault'
+    0x12 = '#MC Machine Check'
+    0x2C = 'Assertion'
+    0x2F = 'Spurious Int'
+}
+
+# Read first 48 IDT entries (48 * 16 = 768 bytes)
+$count = 48
+$idtData = Read-KernelVaToUserAlloc -Handle $hFile -TargetVA $idtBase -Size ($count * 16)
+
+Write-Host "=== IDT Entries ===" -ForegroundColor Cyan
+Write-Host ("{0,-6} {1,-28} {2,-20} {3}" -f "Vec", "Name", "Handler", "IST")
+Write-Host ("-" * 70)
+
+for ($i = 0; $i -lt $count; $i++) {
+    $off = $i * 16
+    $lo   = [Int32][Marshal]::ReadInt16($idtData.AllocatedUserPtr, $off) -band 0xFFFF
+    $sel  = [Int32][Marshal]::ReadInt16($idtData.AllocatedUserPtr, $off + 2) -band 0xFFFF
+    $ist  = [Marshal]::ReadByte($idtData.AllocatedUserPtr, $off + 4) -band 0x7
+    $mid  = [Int32][Marshal]::ReadInt16($idtData.AllocatedUserPtr, $off + 6) -band 0xFFFF
+    $hi   = [Int64][Int32][Marshal]::ReadInt32($idtData.AllocatedUserPtr, $off + 8)
+
+    $handler = ($hi -shl 32) -bor ($mid -shl 16) -bor $lo
+
+    $name = if ($names.ContainsKey($i)) { $names[$i] } else { "-" }
+
+    if ($handler -ne 0) {
+        $istStr = if ($ist -gt 0) { "IST$ist" } else { "-" }
+        Write-Host ("{0,-6} {1,-28} {2,-20} {3}" -f "0x$($i.ToString('X2'))", $name, (Fmt $handler), $istStr)
+    }
+}
+
+foreach ($ptr in @($idtResult, $gdtResult, $tssResult, $idtData)) {
+    if ($ptr -and $ptr.AllocatedUserPtr -ne [IntPtr]::Zero) {
+        Free-IntPtr $ptr.AllocatedUserPtr -Method NtHandle
+    }
+}
+
 Free-IntPtr $hFile -Method NtHandle
 ```
 
