@@ -99,12 +99,12 @@ Write-Host
 # Case Windows 11, Disable HVCI
 # Invoke-Driver -DriverPath 'D:\Working Project\KernelHelper.sys' -DeviceName KernelHelper
 # $hFile = Session get from printOut
-# Assert-KernelHandle -Handle $hFile
 
 # Case Windows 10 .. 
 Invoke-SeValidateImageHeaderHook -Install
 $hFile = Get-FileHandle KernelHelper
 Invoke-SeValidateImageHeaderHook -Remove
+
 Assert-KernelHandle -Handle $hFile
 Write-Host
 
