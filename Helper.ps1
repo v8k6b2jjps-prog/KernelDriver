@@ -1005,6 +1005,9 @@ Invoke-SeValidateImageHeaderHook -Remove
 Assert-KernelHandle -Handle $hFile
 Write-Host
 
+#Free-IntPtr $hFile -Method NtHandle
+
+<#
 $psTerminate  = 7373820 # From PDB, Windows 10.0.19044.7846
 $ntMod = Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe'
 $ntVA  = [Int64]$ntMod.ImageBase
@@ -1276,5 +1279,4 @@ foreach ($ptr in @($idtResult, $gdtResult, $tssResult, $idtData)) {
         Free-IntPtr $ptr.AllocatedUserPtr -Method NtHandle
     }
 }
-
-Free-IntPtr $hFile -Method NtHandle
+#>
