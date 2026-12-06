@@ -92,18 +92,23 @@ Open a handle to `\\.\KernelHelper` and invoke the wrapper functions:
 Clear-Host
 Write-Host
 
-# Map driver first ...
-# Invoke-Driver -DriverPath 'C:\Users\Administrator\Desktop\KernelHelper\x64\Release\KernelHelper.sys' -DeviceName KernelHelper
-
 # ---------------------------------------------------------------------------
 # Configuration & Handle Validation
 # ---------------------------------------------------------------------------
 
-$hFile        = [IntPtr]5692L   # Update to current session's open handle
-$psTerminate  = 7373820         # Verify RVA matches current ntoskrnl.exe build
+# Case Windows 11, Disable HVCI
+# Invoke-Driver -DriverPath 'D:\Working Project\KernelHelper.sys' -DeviceName KernelHelper
+# $hFile = Session get from printOut
+# Assert-KernelHandle -Handle $hFile
 
+# Case Windows 10 .. 
+Invoke-SeValidateImageHeaderHook -Install
+$hFile = Get-FileHandle KernelHelper
+Invoke-SeValidateImageHeaderHook -Remove
 Assert-KernelHandle -Handle $hFile
+Write-Host
 
+$psTerminate  = 7373820 # From PDB, Windows 10.0.19044.7846
 $ntMod = Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe'
 $ntVA  = [Int64]$ntMod.ImageBase
 
@@ -190,6 +195,9 @@ $ptValue   = [System.BitConverter]::ToInt64($ptBytes, 0)
 
 Write-Host ("  [+] Read VA / PA   : VA 0x{0:X16} = {1} | PA 0x{2:X} = {3}" -f $va, $vaValue, $paInfo.PhysicalAddress, $paValue)
 Write-Host ("  [+] Page Walk      : CR3 0x{0:X} | Page {1} | PA 0x{2:X} = {3}" -f $ptInfo.CR3, $ptInfo.PageSize, $ptInfo.PhysicalAddress, $ptValue)
+Write-Host
+
+Free-IntPtr $hFile -Method NtHandle
 ```
 
 ### 3. Unloading the Driver
