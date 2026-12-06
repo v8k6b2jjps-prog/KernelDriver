@@ -4,6 +4,11 @@
 #include <intrin.h>
 #pragma warning(pop)
 
+// Suppress WDK 28000 Code Analysis false positives (ExAllocatePool2/MmGetSystemRoutineAddress SAL)
+#pragma warning(disable: 28118)  // IRQL annotation mismatch (MmGetSystemRoutineAddress)
+#pragma warning(disable: 28160)  // "must succeed" pool annotation (ExAllocatePoolZero etc.)
+#pragma warning(disable: 28175)  // struct member access beyond annotation
+
 #include "Shared.h"
 
 #ifndef PROCESS_TERMINATE
@@ -59,6 +64,47 @@ using fnMmCopyVirtualMemory = NTSTATUS(NTAPI*)(
     );
 
 static fnMmCopyVirtualMemory g_MmCopyVirtualMemory = nullptr;
+
+// -------------------------------------------------------------------------
+// ObCreateObject / ObInsertObject / ObMakeTemporaryObject — all EXPORTED
+// Used to build a DRIVER_OBJECT for mapped drivers
+// -------------------------------------------------------------------------
+using fnObCreateObject = NTSTATUS(NTAPI*)(
+    KPROCESSOR_MODE ProbeMode,
+    POBJECT_TYPE    ObjectType,
+    POBJECT_ATTRIBUTES ObjectAttributes,
+    KPROCESSOR_MODE OwnershipMode,
+    PVOID           ParseContext,
+    ULONG           ObjectBodySize,
+    ULONG           PagedPoolCharge,
+    ULONG           NonPagedPoolCharge,
+    PVOID*          Object
+    );
+
+using fnObInsertObject = NTSTATUS(NTAPI*)(
+    PVOID           Object,
+    PACCESS_STATE   PassedAccessState,
+    ACCESS_MASK     DesiredAccess,
+    ULONG           ObjectPointerBias,
+    PVOID*          NewObject,
+    PHANDLE         Handle
+    );
+
+using fnObMakeTemporaryObject = VOID(NTAPI*)(PVOID Object);
+
+static fnObCreateObject        g_ObCreateObject        = nullptr;
+static fnObInsertObject        g_ObInsertObject        = nullptr;
+static fnObMakeTemporaryObject g_ObMakeTemporaryObject = nullptr;
+
+// IoDriverObjectType — exported kernel global (type object for DRIVER_OBJECT)
+extern "C" POBJECT_TYPE* IoDriverObjectType;
+
+// IopInvalidDeviceRequest — captured from our own DriverObject before we overwrite MajorFunction
+static PDRIVER_DISPATCH g_IopInvalidDeviceRequest = nullptr;
+
+// DRIVER_OBJECT layout constants (x64)
+#define DRIVER_OBJECT_MAJORFUNC_COUNT 28
+#define DO_DEVICE_INITIALIZING_FLAG   0x00000080
 
 // Single-threaded IoSpace mapping tracker (initialized in DriverEntry)
 typedef struct _IOSPACE_MAPPING_ENTRY {
@@ -124,6 +170,39 @@ static NTSTATUS ReadPhysicalUInt64(ULONGLONG PhysicalAddress, PULONGLONG OutValu
     RtlCopyMemory(OutValue, mapped, sizeof(ULONGLONG));
     MmUnmapIoSpace(mapped, sizeof(ULONGLONG));
     return STATUS_SUCCESS;
+}
+
+// -------------------------------------------------------------------------
+// 15. Write Cross-Process Memory
+// -------------------------------------------------------------------------
+NTSTATUS WriteTargetProcessMemory(ULONG ProcessId, PVOID TargetAddress, PVOID UserBuffer, SIZE_T Size, PSIZE_T BytesWritten) {
+    if (!g_MmCopyVirtualMemory) return STATUS_PROCEDURE_NOT_FOUND;
+    if (!TargetAddress || Size == 0 || !BytesWritten) return STATUS_INVALID_PARAMETER;
+
+    NTSTATUS status = ValidateUserBuffer(UserBuffer, Size, FALSE);
+    if (!NT_SUCCESS(status)) return status;
+
+    PEPROCESS targetProcess = nullptr;
+    status = PsLookupProcessByProcessId(ULongToHandle(ProcessId), &targetProcess);
+    if (!NT_SUCCESS(status)) return status;
+
+    SIZE_T copied = 0;
+    status = g_MmCopyVirtualMemory(
+        PsGetCurrentProcess(),
+        UserBuffer,
+        targetProcess,
+        TargetAddress,
+        Size,
+        UserMode,
+        &copied
+    );
+
+    ObDereferenceObject(targetProcess);
+
+    if (NT_SUCCESS(status)) {
+        *BytesWritten = copied;
+    }
+    return status;
 }
 
 // -------------------------------------------------------------------------
@@ -298,22 +377,28 @@ NTSTATUS InvokeKernelFunctionByVa(
     using fn12 = ULONGLONG(NTAPI*)(ULONGLONG, ULONGLONG, ULONGLONG, ULONGLONG, ULONGLONG, ULONGLONG, ULONGLONG, ULONGLONG, ULONGLONG, ULONGLONG, ULONGLONG, ULONGLONG);
 
     ULONGLONG ret = 0;
+    NTSTATUS status = STATUS_SUCCESS;
 
-    switch (ArgCount) {
-    case 0:  ret = ((fn0)FunctionVA)(); break;
-    case 1:  ret = ((fn1)FunctionVA)(Args[0]); break;
-    case 2:  ret = ((fn2)FunctionVA)(Args[0], Args[1]); break;
-    case 3:  ret = ((fn3)FunctionVA)(Args[0], Args[1], Args[2]); break;
-    case 4:  ret = ((fn4)FunctionVA)(Args[0], Args[1], Args[2], Args[3]); break;
-    case 5:  ret = ((fn5)FunctionVA)(Args[0], Args[1], Args[2], Args[3], Args[4]); break;
-    case 6:  ret = ((fn6)FunctionVA)(Args[0], Args[1], Args[2], Args[3], Args[4], Args[5]); break;
-    case 7:  ret = ((fn7)FunctionVA)(Args[0], Args[1], Args[2], Args[3], Args[4], Args[5], Args[6]); break;
-    case 8:  ret = ((fn8)FunctionVA)(Args[0], Args[1], Args[2], Args[3], Args[4], Args[5], Args[6], Args[7]); break;
-    case 9:  ret = ((fn9)FunctionVA)(Args[0], Args[1], Args[2], Args[3], Args[4], Args[5], Args[6], Args[7], Args[8]); break;
-    case 10: ret = ((fn10)FunctionVA)(Args[0], Args[1], Args[2], Args[3], Args[4], Args[5], Args[6], Args[7], Args[8], Args[9]); break;
-    case 11: ret = ((fn11)FunctionVA)(Args[0], Args[1], Args[2], Args[3], Args[4], Args[5], Args[6], Args[7], Args[8], Args[9], Args[10]); break;
-    case 12: ret = ((fn12)FunctionVA)(Args[0], Args[1], Args[2], Args[3], Args[4], Args[5], Args[6], Args[7], Args[8], Args[9], Args[10], Args[11]); break;
-    default: return STATUS_INVALID_PARAMETER;
+    __try {
+        switch (ArgCount) {
+        case 0:  ret = ((fn0)FunctionVA)(); break;
+        case 1:  ret = ((fn1)FunctionVA)(Args[0]); break;
+        case 2:  ret = ((fn2)FunctionVA)(Args[0], Args[1]); break;
+        case 3:  ret = ((fn3)FunctionVA)(Args[0], Args[1], Args[2]); break;
+        case 4:  ret = ((fn4)FunctionVA)(Args[0], Args[1], Args[2], Args[3]); break;
+        case 5:  ret = ((fn5)FunctionVA)(Args[0], Args[1], Args[2], Args[3], Args[4]); break;
+        case 6:  ret = ((fn6)FunctionVA)(Args[0], Args[1], Args[2], Args[3], Args[4], Args[5]); break;
+        case 7:  ret = ((fn7)FunctionVA)(Args[0], Args[1], Args[2], Args[3], Args[4], Args[5], Args[6]); break;
+        case 8:  ret = ((fn8)FunctionVA)(Args[0], Args[1], Args[2], Args[3], Args[4], Args[5], Args[6], Args[7]); break;
+        case 9:  ret = ((fn9)FunctionVA)(Args[0], Args[1], Args[2], Args[3], Args[4], Args[5], Args[6], Args[7], Args[8]); break;
+        case 10: ret = ((fn10)FunctionVA)(Args[0], Args[1], Args[2], Args[3], Args[4], Args[5], Args[6], Args[7], Args[8], Args[9]); break;
+        case 11: ret = ((fn11)FunctionVA)(Args[0], Args[1], Args[2], Args[3], Args[4], Args[5], Args[6], Args[7], Args[8], Args[9], Args[10]); break;
+        case 12: ret = ((fn12)FunctionVA)(Args[0], Args[1], Args[2], Args[3], Args[4], Args[5], Args[6], Args[7], Args[8], Args[9], Args[10], Args[11]); break;
+        default: return STATUS_INVALID_PARAMETER;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        return GetExceptionCode();
     }
 
     *OutReturnValue = ret;
@@ -511,18 +596,13 @@ NTSTATUS WriteUserBufferToKernelVa(PVOID TargetVA, PVOID SourceUserBuffer, SIZE_
     SIZE_T remaining = Size;
 
     while (remaining > 0) {
-        if (!MmIsAddressValid(dstVa)) {
-            status = STATUS_ACCESS_VIOLATION;
-            break;
-        }
-
         ULONG_PTR pageOffset = (ULONG_PTR)dstVa & (PAGE_SIZE - 1);
         SIZE_T chunk = PAGE_SIZE - pageOffset;
         if (chunk > remaining) chunk = remaining;
 
         PHYSICAL_ADDRESS pa = MmGetPhysicalAddress(dstVa);
         if (pa.QuadPart == 0) {
-            status = STATUS_UNSUCCESSFUL;
+            status = STATUS_ACCESS_VIOLATION;
             break;
         }
 
@@ -535,17 +615,17 @@ NTSTATUS WriteUserBufferToKernelVa(PVOID TargetVA, PVOID SourceUserBuffer, SIZE_
             break;
         }
 
-		__try {
-			RtlCopyMemory((PUCHAR)mappedPage + pageOffset, srcBuf, chunk);
-		}
-		__except (EXCEPTION_EXECUTE_HANDLER) {
-			status = GetExceptionCode();
-		}
+        __try {
+            RtlCopyMemory((PUCHAR)mappedPage + pageOffset, srcBuf, chunk);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            status = GetExceptionCode();
+        }
 
-		MmUnmapIoSpace(mappedPage, PAGE_SIZE);
-		if (!NT_SUCCESS(status)) {
-			break;
-		}
+        MmUnmapIoSpace(mappedPage, PAGE_SIZE);
+        if (!NT_SUCCESS(status)) {
+            break;
+        }
 
         dstVa += chunk;
         srcBuf += chunk;
@@ -940,6 +1020,578 @@ NTSTATUS HandlePortIo(PPORT_IO_REQUEST Req, BOOLEAN IsWrite) {
 }
 
 // -------------------------------------------------------------------------
+// 17. CPUID — Kernel-Mode __cpuid / __cpuidex
+// -------------------------------------------------------------------------
+NTSTATUS HandleCpuid(PCPUID_REQUEST Req) {
+    if (!Req) return STATUS_INVALID_PARAMETER;
+
+#if defined(_M_IX86) || defined(_M_X64)
+    int cpuInfo[4] = { 0 };
+    __cpuidex(cpuInfo, (int)Req->FunctionId, (int)Req->SubFunctionId);
+    Req->Eax = (ULONG)cpuInfo[0];
+    Req->Ebx = (ULONG)cpuInfo[1];
+    Req->Ecx = (ULONG)cpuInfo[2];
+    Req->Edx = (ULONG)cpuInfo[3];
+    return STATUS_SUCCESS;
+#else
+    return STATUS_NOT_SUPPORTED;
+#endif
+}
+
+// -------------------------------------------------------------------------
+// 18. Kernel Pool Allocator (NonPaged, with tracking list for cleanup)
+// -------------------------------------------------------------------------
+typedef struct _POOL_ALLOC_ENTRY {
+    LIST_ENTRY ListEntry;
+    PVOID Address;
+    SIZE_T Size;
+    ULONG Tag;
+} POOL_ALLOC_ENTRY, * PPOOL_ALLOC_ENTRY;
+
+static LIST_ENTRY g_PoolAllocList;
+// Initialize in DriverEntry: InitializeListHead(&g_PoolAllocList);
+
+NTSTATUS HandleAllocatePool(PALLOC_POOL_REQUEST Req) {
+    if (!Req) return STATUS_INVALID_PARAMETER;
+    if (Req->Size == 0 || Req->Size > (64ULL * 1024 * 1024)) return STATUS_INVALID_PARAMETER; // 64 MB max
+
+    ULONG tag = Req->PoolTag;
+    if (tag == 0) tag = 'hlpK'; // Default tag
+
+    PVOID block = ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)Req->Size, tag);
+    if (!block) return STATUS_INSUFFICIENT_RESOURCES;
+
+    // Track allocation for cleanup
+    auto record = (PPOOL_ALLOC_ENTRY)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(POOL_ALLOC_ENTRY), 'plMK');
+    if (!record) {
+        ExFreePoolWithTag(block, tag);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    record->Address = block;
+    record->Size = (SIZE_T)Req->Size;
+    record->Tag = tag;
+    InsertTailList(&g_PoolAllocList, &record->ListEntry);
+
+    Req->KernelAddress = (ULONGLONG)block;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS HandleFreePool(PFREE_POOL_REQUEST Req) {
+    if (!Req) return STATUS_INVALID_PARAMETER;
+    if (!Req->KernelAddress) return STATUS_INVALID_PARAMETER;
+
+    PVOID target = (PVOID)Req->KernelAddress;
+
+    // Find and remove from tracking list
+    for (PLIST_ENTRY entry = g_PoolAllocList.Flink; entry != &g_PoolAllocList; entry = entry->Flink) {
+        auto curr = CONTAINING_RECORD(entry, POOL_ALLOC_ENTRY, ListEntry);
+        if (curr->Address == target) {
+            RemoveEntryList(entry);
+            ExFreePoolWithTag(curr->Address, curr->Tag);
+            ExFreePoolWithTag(curr, 'plMK');
+            return STATUS_SUCCESS;
+        }
+    }
+
+    return STATUS_NOT_FOUND; // Not in our tracking list
+}
+
+
+// -------------------------------------------------------------------------
+// 16. Manual Kernel Driver Mapper (PE Loader)
+// -------------------------------------------------------------------------
+
+// Minimal PE structures (avoid including winnt.h in kernel)
+#pragma pack(push, 1)
+typedef struct _MY_IMAGE_DOS_HEADER {
+    USHORT e_magic;
+    USHORT e_cblp; USHORT e_cp; USHORT e_crlc; USHORT e_cparhdr;
+    USHORT e_minalloc; USHORT e_maxalloc; USHORT e_ss; USHORT e_sp;
+    USHORT e_csum; USHORT e_ip; USHORT e_cs; USHORT e_lfarlc;
+    USHORT e_ovno; USHORT e_res[4]; USHORT e_oemid; USHORT e_oeminfo;
+    USHORT e_res2[10];
+    LONG   e_lfanew;
+} MY_IMAGE_DOS_HEADER;
+
+typedef struct _MY_IMAGE_FILE_HEADER {
+    USHORT Machine;
+    USHORT NumberOfSections;
+    ULONG  TimeDateStamp;
+    ULONG  PointerToSymbolTable;
+    ULONG  NumberOfSymbols;
+    USHORT SizeOfOptionalHeader;
+    USHORT Characteristics;
+} MY_IMAGE_FILE_HEADER;
+
+typedef struct _MY_IMAGE_DATA_DIRECTORY {
+    ULONG VirtualAddress;
+    ULONG Size;
+} MY_IMAGE_DATA_DIRECTORY;
+
+typedef struct _MY_IMAGE_OPTIONAL_HEADER64 {
+    USHORT Magic;
+    UCHAR  MajorLinkerVersion; UCHAR MinorLinkerVersion;
+    ULONG  SizeOfCode; ULONG SizeOfInitializedData; ULONG SizeOfUninitializedData;
+    ULONG  AddressOfEntryPoint;
+    ULONG  BaseOfCode;
+    ULONGLONG ImageBase;
+    ULONG  SectionAlignment;
+    ULONG  FileAlignment;
+    USHORT MajorOperatingSystemVersion; USHORT MinorOperatingSystemVersion;
+    USHORT MajorImageVersion; USHORT MinorImageVersion;
+    USHORT MajorSubsystemVersion; USHORT MinorSubsystemVersion;
+    ULONG  Win32VersionValue;
+    ULONG  SizeOfImage;
+    ULONG  SizeOfHeaders;
+    ULONG  CheckSum;
+    USHORT Subsystem;
+    USHORT DllCharacteristics;
+    ULONGLONG SizeOfStackReserve; ULONGLONG SizeOfStackCommit;
+    ULONGLONG SizeOfHeapReserve; ULONGLONG SizeOfHeapCommit;
+    ULONG  LoaderFlags;
+    ULONG  NumberOfRvaAndSizes;
+    MY_IMAGE_DATA_DIRECTORY DataDirectory[16];
+} MY_IMAGE_OPTIONAL_HEADER64;
+
+typedef struct _MY_IMAGE_NT_HEADERS64 {
+    ULONG Signature;
+    MY_IMAGE_FILE_HEADER FileHeader;
+    MY_IMAGE_OPTIONAL_HEADER64 OptionalHeader;
+} MY_IMAGE_NT_HEADERS64;
+
+typedef struct _MY_IMAGE_SECTION_HEADER {
+    UCHAR  Name[8];
+    ULONG  VirtualSize;
+    ULONG  VirtualAddress;
+    ULONG  SizeOfRawData;
+    ULONG  PointerToRawData;
+    ULONG  PointerToRelocations;
+    ULONG  PointerToLinenumbers;
+    USHORT NumberOfRelocations;
+    USHORT NumberOfLinenumbers;
+    ULONG  Characteristics;
+} MY_IMAGE_SECTION_HEADER;
+
+typedef struct _MY_IMAGE_BASE_RELOCATION {
+    ULONG VirtualAddress;
+    ULONG SizeOfBlock;
+} MY_IMAGE_BASE_RELOCATION;
+
+typedef struct _MY_IMAGE_IMPORT_DESCRIPTOR {
+    ULONG OriginalFirstThunk;
+    ULONG TimeDateStamp;
+    ULONG ForwarderChain;
+    ULONG Name;
+    ULONG FirstThunk;
+} MY_IMAGE_IMPORT_DESCRIPTOR;
+
+typedef struct _MY_IMAGE_IMPORT_BY_NAME {
+    USHORT Hint;
+    CHAR   Name[1];
+} MY_IMAGE_IMPORT_BY_NAME;
+#pragma pack(pop)
+
+#define MY_IMAGE_DOS_SIGNATURE       0x5A4D
+#define MY_IMAGE_NT_SIGNATURE        0x00004550
+#define MY_IMAGE_DIRECTORY_ENTRY_IMPORT    1
+#define MY_IMAGE_DIRECTORY_ENTRY_BASERELOC 5
+#define MY_IMAGE_REL_BASED_DIR64     10
+#define MY_IMAGE_REL_BASED_ABSOLUTE  0
+#define MY_IMAGE_ORDINAL_FLAG64      0x8000000000000000ULL
+#define MY_IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG 10
+
+// IMAGE_LOAD_CONFIG_DIRECTORY64 — only need offset 0x58 (SecurityCookie)
+#pragma pack(push, 1)
+typedef struct _MY_IMAGE_LOAD_CONFIG64 {
+    ULONG     Size;
+    ULONG     TimeDateStamp;
+    USHORT    MajorVersion;
+    USHORT    MinorVersion;
+    ULONG     GlobalFlagsClear;
+    ULONG     GlobalFlagsSet;
+    ULONG     CriticalSectionDefaultTimeout;
+    ULONGLONG DeCommitFreeBlockThreshold;
+    ULONGLONG DeCommitTotalFreeThreshold;
+    ULONGLONG LockPrefixTable;
+    ULONGLONG MaximumAllocationSize;
+    ULONGLONG VirtualMemoryThreshold;
+    ULONGLONG ProcessAffinityMask;
+    ULONG     ProcessHeapFlags;
+    USHORT    CSDVersion;
+    USHORT    DependentLoadFlags;
+    ULONGLONG EditList;
+    ULONGLONG SecurityCookie;              // offset 0x58 — VA of __security_cookie
+} MY_IMAGE_LOAD_CONFIG64;
+#pragma pack(pop)
+
+#define GS_DEFAULT_COOKIE 0x00002B992DDFA232ULL
+
+// Tracked mapped driver entry for cleanup
+typedef struct _MAPPED_DRIVER_ENTRY {
+    LIST_ENTRY ListEntry;
+    PVOID      ImageBase;
+    SIZE_T     ImageSize;
+} MAPPED_DRIVER_ENTRY, * PMAPPED_DRIVER_ENTRY;
+
+static LIST_ENTRY g_MappedDriversList;
+// Initialize in DriverEntry: InitializeListHead(&g_MappedDriversList);
+
+static NTSTATUS ProcessRelocations(PUCHAR imageBase, ULONGLONG delta, MY_IMAGE_DATA_DIRECTORY* relocDir) {
+    if (relocDir->VirtualAddress == 0 || relocDir->Size == 0) {
+        return (delta == 0) ? STATUS_SUCCESS : STATUS_CONFLICTING_ADDRESSES;
+    }
+
+    auto reloc = (MY_IMAGE_BASE_RELOCATION*)(imageBase + relocDir->VirtualAddress);
+    PUCHAR relocEnd = (PUCHAR)reloc + relocDir->Size;
+
+    while ((PUCHAR)reloc < relocEnd && reloc->SizeOfBlock >= sizeof(MY_IMAGE_BASE_RELOCATION)) {
+        ULONG entryCount = (reloc->SizeOfBlock - sizeof(MY_IMAGE_BASE_RELOCATION)) / sizeof(USHORT);
+        PUSHORT entries = (PUSHORT)((PUCHAR)reloc + sizeof(MY_IMAGE_BASE_RELOCATION));
+
+        for (ULONG i = 0; i < entryCount; i++) {
+            USHORT type = entries[i] >> 12;
+            USHORT offset = entries[i] & 0xFFF;
+
+            if (type == MY_IMAGE_REL_BASED_DIR64) {
+                PULONGLONG target = (PULONGLONG)(imageBase + reloc->VirtualAddress + offset);
+                *target += delta;
+            }
+            else if (type != MY_IMAGE_REL_BASED_ABSOLUTE) {
+                return STATUS_NOT_SUPPORTED;
+            }
+        }
+
+        reloc = (MY_IMAGE_BASE_RELOCATION*)((PUCHAR)reloc + reloc->SizeOfBlock);
+    }
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS ResolveImports(PUCHAR imageBase, MY_IMAGE_DATA_DIRECTORY* importDir) {
+    if (importDir->VirtualAddress == 0 || importDir->Size == 0) {
+        return STATUS_SUCCESS;
+    }
+
+    auto desc = (MY_IMAGE_IMPORT_DESCRIPTOR*)(imageBase + importDir->VirtualAddress);
+
+    while (desc->Name != 0) {
+        const char* moduleName = (const char*)(imageBase + desc->Name);
+
+        // Resolve module base for non-ntoskrnl imports
+        ULONGLONG moduleBase = 0;
+        ULONG moduleSize = 0;
+        BOOLEAN isNtoskrnl = (_stricmp(moduleName, "ntoskrnl.exe") == 0 ||
+            _stricmp(moduleName, "NTOSKRNL.EXE") == 0 ||
+            _stricmp(moduleName, "ntkrnlmp.exe") == 0 ||
+            _stricmp(moduleName, "ntkrnlpa.exe") == 0);
+
+        if (!isNtoskrnl) {
+            // Try to find the module — HAL, FLTMGR, etc.
+            GetKernelModuleInfo(moduleName, &moduleBase, &moduleSize);
+        }
+
+        PULONGLONG thunk = (PULONGLONG)(imageBase + desc->FirstThunk);
+        PULONGLONG origThunk = desc->OriginalFirstThunk
+            ? (PULONGLONG)(imageBase + desc->OriginalFirstThunk)
+            : thunk;
+
+        while (*origThunk != 0) {
+            PVOID resolved = nullptr;
+
+            if (*origThunk & MY_IMAGE_ORDINAL_FLAG64) {
+                // Ordinal import — not supported via MmGetSystemRoutineAddress
+                return STATUS_ORDINAL_NOT_FOUND;
+            }
+
+            auto importByName = (MY_IMAGE_IMPORT_BY_NAME*)(imageBase + (ULONG)(*origThunk & 0x7FFFFFFF));
+
+            // Build UNICODE_STRING from ASCII function name
+            ANSI_STRING ansiName;
+            RtlInitAnsiString(&ansiName, importByName->Name);
+
+            UNICODE_STRING unicodeName;
+            NTSTATUS status = RtlAnsiStringToUnicodeString(&unicodeName, &ansiName, TRUE);
+            if (!NT_SUCCESS(status)) return status;
+
+            resolved = MmGetSystemRoutineAddress(&unicodeName);
+            RtlFreeUnicodeString(&unicodeName);
+
+            if (!resolved) {
+                return STATUS_PROCEDURE_NOT_FOUND;
+            }
+
+            *thunk = (ULONGLONG)resolved;
+
+            thunk++;
+            origThunk++;
+        }
+
+        desc++;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+// Fix /GS security cookie — same logic as Invoke-Driver
+static VOID FixSecurityCookie(PUCHAR imageBase, MY_IMAGE_NT_HEADERS64* ntHeaders) {
+    if (ntHeaders->OptionalHeader.NumberOfRvaAndSizes <= MY_IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) return;
+
+    MY_IMAGE_DATA_DIRECTORY* lcDir = &ntHeaders->OptionalHeader.DataDirectory[MY_IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG];
+    if (lcDir->VirtualAddress == 0 || lcDir->Size < FIELD_OFFSET(MY_IMAGE_LOAD_CONFIG64, SecurityCookie) + sizeof(ULONGLONG)) return;
+
+    auto loadConfig = (MY_IMAGE_LOAD_CONFIG64*)(imageBase + lcDir->VirtualAddress);
+    if (loadConfig->SecurityCookie == 0) return;
+
+    // SecurityCookie field is an absolute VA — convert to pointer in mapped image
+    ULONGLONG cookieVA = loadConfig->SecurityCookie;
+    ULONGLONG imageBaseVA = (ULONGLONG)imageBase;
+    ULONGLONG preferredBase = ntHeaders->OptionalHeader.ImageBase;
+
+    // The cookie VA was relocated already, so it points into our mapped image
+    // But we need to verify it's within bounds
+    ULONGLONG offsetInImage = cookieVA - imageBaseVA;
+    if (offsetInImage >= ntHeaders->OptionalHeader.SizeOfImage) return;
+
+    PULONGLONG pCookie = (PULONGLONG)(imageBase + offsetInImage);
+
+    // If the cookie is still the default CRT value, replace with something unique
+    if (*pCookie == GS_DEFAULT_COOKIE || *pCookie == 0) {
+        LARGE_INTEGER perfCounter = KeQueryPerformanceCounter(nullptr);
+        ULONGLONG newCookie = (ULONGLONG)imageBase ^ perfCounter.QuadPart ^ 0xDEADBEEFCAFE0000ULL;
+        // Cookie must NOT be the default value and the top 16 bits should not be zero
+        if (newCookie == GS_DEFAULT_COOKIE) newCookie ^= 1;
+        *pCookie = newCookie;
+    }
+}
+
+typedef NTSTATUS(NTAPI* fnDriverEntry)(PDRIVER_OBJECT, PUNICODE_STRING);
+
+NTSTATUS MapDriverFromBuffer(PVOID PeBuffer, SIZE_T PeSize, PVOID* OutImageBase, PVOID* OutEntryPoint, PNTSTATUS OutEntryResult) {
+    if (!PeBuffer || PeSize < sizeof(MY_IMAGE_DOS_HEADER) || !OutImageBase || !OutEntryPoint || !OutEntryResult) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    *OutImageBase = nullptr;
+    *OutEntryPoint = nullptr;
+    *OutEntryResult = STATUS_UNSUCCESSFUL;
+
+    // Copy PE to kernel buffer first
+    PVOID kPeBuf = ExAllocatePool2(POOL_FLAG_NON_PAGED, PeSize, 'peMK');
+    if (!kPeBuf) return STATUS_INSUFFICIENT_RESOURCES;
+
+    __try {
+        RtlCopyMemory(kPeBuf, PeBuffer, PeSize);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        ExFreePoolWithTag(kPeBuf, 'peMK');
+        return GetExceptionCode();
+    }
+
+    PUCHAR peData = (PUCHAR)kPeBuf;
+
+    // Validate DOS header
+    auto dosHeader = (MY_IMAGE_DOS_HEADER*)peData;
+    if (dosHeader->e_magic != MY_IMAGE_DOS_SIGNATURE ||
+        (ULONG)dosHeader->e_lfanew + sizeof(MY_IMAGE_NT_HEADERS64) > PeSize) {
+        ExFreePoolWithTag(kPeBuf, 'peMK');
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+
+    // Validate NT headers
+    auto ntHeaders = (MY_IMAGE_NT_HEADERS64*)(peData + dosHeader->e_lfanew);
+    if (ntHeaders->Signature != MY_IMAGE_NT_SIGNATURE ||
+        ntHeaders->OptionalHeader.Magic != 0x020B) {  // PE32+ only
+        ExFreePoolWithTag(kPeBuf, 'peMK');
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+
+    SIZE_T imageSize = ntHeaders->OptionalHeader.SizeOfImage;
+    if (imageSize == 0 || imageSize > 64 * 1024 * 1024) {  // 64 MB max
+        ExFreePoolWithTag(kPeBuf, 'peMK');
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+
+    // Allocate image in NonPaged pool
+    PVOID imageBase = ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, imageSize, 'mpMK');
+    if (!imageBase) {
+        ExFreePoolWithTag(kPeBuf, 'peMK');
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlZeroMemory(imageBase, imageSize);
+
+    // Copy headers
+    SIZE_T headerSize = ntHeaders->OptionalHeader.SizeOfHeaders;
+    if (headerSize > PeSize) headerSize = PeSize;
+    if (headerSize > imageSize) headerSize = imageSize;
+#pragma warning(suppress: 6386)
+    RtlCopyMemory(imageBase, peData, headerSize);
+
+    // Copy sections
+    auto sectionHeader = (MY_IMAGE_SECTION_HEADER*)((PUCHAR)&ntHeaders->OptionalHeader +
+        ntHeaders->FileHeader.SizeOfOptionalHeader);
+
+    for (USHORT i = 0; i < ntHeaders->FileHeader.NumberOfSections; i++) {
+        if (sectionHeader[i].SizeOfRawData == 0) continue;
+
+        if (sectionHeader[i].PointerToRawData + sectionHeader[i].SizeOfRawData > PeSize ||
+            sectionHeader[i].VirtualAddress + sectionHeader[i].SizeOfRawData > imageSize) {
+            ExFreePoolWithTag(imageBase, 'mpMK');
+            ExFreePoolWithTag(kPeBuf, 'peMK');
+            return STATUS_INVALID_IMAGE_FORMAT;
+        }
+
+        RtlCopyMemory(
+            (PUCHAR)imageBase + sectionHeader[i].VirtualAddress,
+            peData + sectionHeader[i].PointerToRawData,
+            sectionHeader[i].SizeOfRawData
+        );
+    }
+
+    // Done with raw PE buffer
+    ExFreePoolWithTag(kPeBuf, 'peMK');
+    kPeBuf = nullptr;
+
+    // Fix up NT headers pointer to mapped image
+    ntHeaders = (MY_IMAGE_NT_HEADERS64*)((PUCHAR)imageBase + dosHeader->e_lfanew);
+
+    // Process relocations
+    ULONGLONG delta = (ULONGLONG)imageBase - ntHeaders->OptionalHeader.ImageBase;
+    NTSTATUS status = ProcessRelocations(
+        (PUCHAR)imageBase,
+        delta,
+        &ntHeaders->OptionalHeader.DataDirectory[MY_IMAGE_DIRECTORY_ENTRY_BASERELOC]
+    );
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(imageBase, 'mpMK');
+        return status;
+    }
+
+    // Resolve imports
+    status = ResolveImports(
+        (PUCHAR)imageBase,
+        &ntHeaders->OptionalHeader.DataDirectory[MY_IMAGE_DIRECTORY_ENTRY_IMPORT]
+    );
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(imageBase, 'mpMK');
+        return status;
+    }
+
+    // Fix /GS security cookie
+    FixSecurityCookie((PUCHAR)imageBase, ntHeaders);
+
+    // Track the mapping
+    auto record = (PMAPPED_DRIVER_ENTRY)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MAPPED_DRIVER_ENTRY), 'mpMK');
+    if (!record) {
+        ExFreePoolWithTag(imageBase, 'mpMK');
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    record->ImageBase = imageBase;
+    record->ImageSize = imageSize;
+    InsertTailList(&g_MappedDriversList, &record->ListEntry);
+
+    // Calculate entry point
+    PVOID entryPoint = (PUCHAR)imageBase + ntHeaders->OptionalHeader.AddressOfEntryPoint;
+    *OutImageBase = imageBase;
+    *OutEntryPoint = entryPoint;
+
+    // ---------------------------------------------------------------
+    // Create a DRIVER_OBJECT via ObCreateObject (same as Invoke-Driver)
+    // ---------------------------------------------------------------
+    PDRIVER_OBJECT mappedDriverObj = nullptr;
+
+    if (g_ObCreateObject && g_ObInsertObject && g_ObMakeTemporaryObject && IoDriverObjectType) {
+        PVOID drvObj = nullptr;
+        status = g_ObCreateObject(
+            KernelMode,
+            *IoDriverObjectType,
+            nullptr,                   // ObjectAttributes
+            KernelMode,
+            nullptr,                   // ParseContext
+            sizeof(DRIVER_OBJECT) + sizeof(DRIVER_EXTENSION),
+            0,                         // PagedPoolCharge
+            0,                         // NonPagedPoolCharge
+            &drvObj
+        );
+
+        if (NT_SUCCESS(status) && drvObj) {
+            RtlZeroMemory(drvObj, sizeof(DRIVER_OBJECT) + sizeof(DRIVER_EXTENSION));
+
+            mappedDriverObj = (PDRIVER_OBJECT)drvObj;
+
+            // Set Type + Size
+            mappedDriverObj->Type = 4;             // IO_TYPE_DRIVER
+            mappedDriverObj->Size = sizeof(DRIVER_OBJECT);
+
+            // DriverStart / DriverSize
+            mappedDriverObj->DriverStart = imageBase;
+            mappedDriverObj->DriverSize = (ULONG)imageSize;
+
+            // DriverInit (points to mapped DriverEntry — no SAL annotation on raw PE entry)
+#pragma warning(suppress: 28023)
+            mappedDriverObj->DriverInit = (PDRIVER_INITIALIZE)entryPoint;
+
+            // DriverExtension — sits right after DRIVER_OBJECT body
+            PDRIVER_EXTENSION drvExt = (PDRIVER_EXTENSION)((PUCHAR)drvObj + sizeof(DRIVER_OBJECT));
+            mappedDriverObj->DriverExtension = drvExt;
+            drvExt->DriverObject = mappedDriverObj;
+
+            // Fill all 28 MajorFunction slots with IopInvalidDeviceRequest
+            if (g_IopInvalidDeviceRequest) {
+                for (int i = 0; i < DRIVER_OBJECT_MAJORFUNC_COUNT; i++) {
+                    mappedDriverObj->MajorFunction[i] = g_IopInvalidDeviceRequest;
+                }
+            }
+
+            // Insert into object directory (unnamed, temporary)
+            HANDLE hDrvObj = nullptr;
+            status = g_ObInsertObject(drvObj, nullptr, DELETE, 0, nullptr, &hDrvObj);
+            if (NT_SUCCESS(status)) {
+                // Make it temporary so it goes away when handle closes
+                g_ObMakeTemporaryObject(drvObj);
+                if (hDrvObj) ZwClose(hDrvObj);
+            }
+            // If ObInsertObject fails, the object is consumed — don't free it
+        }
+    }
+
+    // Call DriverEntry with the DRIVER_OBJECT (or nullptr if creation failed)
+    __try {
+        *OutEntryResult = ((fnDriverEntry)entryPoint)(mappedDriverObj, nullptr);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        *OutEntryResult = GetExceptionCode();
+    }
+
+    // Clear DO_DEVICE_INITIALIZING on all devices the mapped driver created
+    if (mappedDriverObj && mappedDriverObj->DeviceObject) {
+        PDEVICE_OBJECT devObj = mappedDriverObj->DeviceObject;
+        while (devObj) {
+            devObj->Flags &= ~DO_DEVICE_INITIALIZING_FLAG;
+            devObj = devObj->NextDevice;
+        }
+    }
+
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS UnmapDriver(PVOID ImageBase) {
+    if (!ImageBase) return STATUS_INVALID_PARAMETER;
+
+    for (PLIST_ENTRY entry = g_MappedDriversList.Flink; entry != &g_MappedDriversList; entry = entry->Flink) {
+        auto curr = CONTAINING_RECORD(entry, MAPPED_DRIVER_ENTRY, ListEntry);
+        if (curr->ImageBase == ImageBase) {
+            RemoveEntryList(&curr->ListEntry);
+            ExFreePoolWithTag(curr->ImageBase, 'mpMK');
+            ExFreePoolWithTag(curr, 'mpMK');
+            return STATUS_SUCCESS;
+        }
+    }
+
+    return STATUS_NOT_FOUND;
+}
+
+// -------------------------------------------------------------------------
 // IRP Dispatchers & DriverEntry
 // -------------------------------------------------------------------------
 NTSTATUS DispatchCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
@@ -1154,6 +1806,26 @@ NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             status = STATUS_BUFFER_TOO_SMALL;
         }
         break;
+	case IOCTL_WRITE_PROCESS_MEM:
+        if (inLen >= sizeof(WRITE_PROC_MEM_REQUEST) && outLen >= sizeof(WRITE_PROC_MEM_REQUEST)) {
+            auto req = (PWRITE_PROC_MEM_REQUEST)sysBuf;
+            SIZE_T bytesWritten = 0;
+            status = WriteTargetProcessMemory(
+                req->ProcessId,
+                (PVOID)req->TargetAddress,
+                (PVOID)req->UserBuffer,
+                (SIZE_T)req->Size,
+                &bytesWritten
+            );
+            if (NT_SUCCESS(status)) {
+                req->BytesWritten = bytesWritten;
+                info = sizeof(WRITE_PROC_MEM_REQUEST);
+            }
+        }
+        else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
 
     case IOCTL_GET_KERNEL_MODULE:
         if (inLen >= sizeof(KERNEL_MODULE_REQUEST) && outLen >= sizeof(KERNEL_MODULE_REQUEST)) {
@@ -1211,6 +1883,72 @@ NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
             status = STATUS_BUFFER_TOO_SMALL;
         }
         break;
+
+    case IOCTL_MAP_DRIVER:
+        if (inLen >= sizeof(MAP_DRIVER_REQUEST) && outLen >= sizeof(MAP_DRIVER_REQUEST)) {
+            auto req = (PMAP_DRIVER_REQUEST)sysBuf;
+            PVOID mappedBase = nullptr;
+            PVOID entryPoint = nullptr;
+            NTSTATUS entryResult = STATUS_UNSUCCESSFUL;
+
+            status = MapDriverFromBuffer(
+                (PVOID)req->PeBufferUserVA,
+                (SIZE_T)req->PeBufferSize,
+                &mappedBase,
+                &entryPoint,
+                &entryResult
+            );
+            if (NT_SUCCESS(status)) {
+                req->MappedBaseVA = (ULONGLONG)mappedBase;
+                req->EntryPointVA = (ULONGLONG)entryPoint;
+                req->EntryPointResult = entryResult;
+                info = sizeof(MAP_DRIVER_REQUEST);
+            }
+        }
+        else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+
+    case IOCTL_UNMAP_DRIVER:
+        if (inLen >= sizeof(UNMAP_DRIVER_REQUEST)) {
+            auto req = (PUNMAP_DRIVER_REQUEST)sysBuf;
+            status = UnmapDriver((PVOID)req->MappedBaseVA);
+        }
+        else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+
+    case IOCTL_CPUID:
+        if (inLen >= sizeof(CPUID_REQUEST) && outLen >= sizeof(CPUID_REQUEST)) {
+            status = HandleCpuid((PCPUID_REQUEST)sysBuf);
+            if (NT_SUCCESS(status)) info = sizeof(CPUID_REQUEST);
+        }
+        else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+
+    case IOCTL_ALLOC_POOL:
+        if (inLen >= sizeof(ALLOC_POOL_REQUEST) && outLen >= sizeof(ALLOC_POOL_REQUEST)) {
+            status = HandleAllocatePool((PALLOC_POOL_REQUEST)sysBuf);
+            if (NT_SUCCESS(status)) info = sizeof(ALLOC_POOL_REQUEST);
+        }
+        else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+
+    case IOCTL_FREE_POOL:
+        if (inLen >= sizeof(FREE_POOL_REQUEST)) {
+            status = HandleFreePool((PFREE_POOL_REQUEST)sysBuf);
+        }
+        else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+
     }
 
     Irp->IoStatus.Status = status;
@@ -1225,18 +1963,51 @@ void DriverUnload(PDRIVER_OBJECT DriverObject) {
     if (DriverObject->DeviceObject) {
         IoDeleteDevice(DriverObject->DeviceObject);
     }
+
+    // Free all mapped drivers
+    while (!IsListEmpty(&g_MappedDriversList)) {
+        PLIST_ENTRY entry = RemoveHeadList(&g_MappedDriversList);
+        auto curr = CONTAINING_RECORD(entry, MAPPED_DRIVER_ENTRY, ListEntry);
+        ExFreePoolWithTag(curr->ImageBase, 'mpMK');
+        ExFreePoolWithTag(curr, 'mpMK');
+    }
+
+    // Free all tracked pool allocations
+    while (!IsListEmpty(&g_PoolAllocList)) {
+        PLIST_ENTRY entry = RemoveHeadList(&g_PoolAllocList);
+        auto curr = CONTAINING_RECORD(entry, POOL_ALLOC_ENTRY, ListEntry);
+        ExFreePoolWithTag(curr->Address, curr->Tag);
+        ExFreePoolWithTag(curr, 'plMK');
+    }
 }
 
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     UNREFERENCED_PARAMETER(RegistryPath);
 
     InitializeListHead(&g_IoSpaceMappingsList);
+    InitializeListHead(&g_MappedDriversList);
+    InitializeListHead(&g_PoolAllocList);
 
+    // Capture IopInvalidDeviceRequest BEFORE we overwrite MajorFunction slots.
+    // The kernel pre-fills all 28 slots with it during driver object creation.
+    g_IopInvalidDeviceRequest = DriverObject->MajorFunction[IRP_MJ_CREATE];
+
+    // Resolve exported kernel routines
     UNICODE_STRING routineName = RTL_CONSTANT_STRING(L"MmCopyVirtualMemory");
     g_MmCopyVirtualMemory = (fnMmCopyVirtualMemory)MmGetSystemRoutineAddress(&routineName);
 
     UNICODE_STRING zwQueryName = RTL_CONSTANT_STRING(L"ZwQuerySystemInformation");
     g_ZwQuerySystemInformation = (fnZwQuerySystemInformation)MmGetSystemRoutineAddress(&zwQueryName);
+
+    // Resolve Ob* functions for DRIVER_OBJECT creation (all exported)
+    UNICODE_STRING obCreateName = RTL_CONSTANT_STRING(L"ObCreateObject");
+    g_ObCreateObject = (fnObCreateObject)MmGetSystemRoutineAddress(&obCreateName);
+
+    UNICODE_STRING obInsertName = RTL_CONSTANT_STRING(L"ObInsertObject");
+    g_ObInsertObject = (fnObInsertObject)MmGetSystemRoutineAddress(&obInsertName);
+
+    UNICODE_STRING obTempName = RTL_CONSTANT_STRING(L"ObMakeTemporaryObject");
+    g_ObMakeTemporaryObject = (fnObMakeTemporaryObject)MmGetSystemRoutineAddress(&obTempName);
 
     UNICODE_STRING devName = RTL_CONSTANT_STRING(DEVICE_NAME);
     UNICODE_STRING symLink = RTL_CONSTANT_STRING(SYMBOLIC_NAME);

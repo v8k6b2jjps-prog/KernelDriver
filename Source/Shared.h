@@ -31,6 +31,12 @@
 #define IOCTL_UNMAP_IO_SPACE       CTL_CODE(FILE_DEVICE_UNKNOWN, 0x811, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_READ_PHYSICAL_MEM    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x812, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_WRITE_PHYSICAL_MEM   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x813, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_WRITE_PROCESS_MEM    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x814, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_MAP_DRIVER           CTL_CODE(FILE_DEVICE_UNKNOWN, 0x815, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_UNMAP_DRIVER         CTL_CODE(FILE_DEVICE_UNKNOWN, 0x816, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_CPUID                CTL_CODE(FILE_DEVICE_UNKNOWN, 0x817, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_ALLOC_POOL           CTL_CODE(FILE_DEVICE_UNKNOWN, 0x818, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_FREE_POOL            CTL_CODE(FILE_DEVICE_UNKNOWN, 0x819, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define MAX_KERNEL_CALL_ARGS 12
 
@@ -40,6 +46,39 @@
 //   0 = MmNonCached
 //   1 = MmCached
 //   2 = MmWriteCombined
+
+typedef struct _WRITE_PROC_MEM_REQUEST {
+    unsigned long ProcessId;              // Input: Target PID
+    unsigned long Reserved;               // Explicit 8-byte alignment padding
+    unsigned long long TargetAddress;     // Input: Target process VA to write to
+    unsigned long long UserBuffer;        // Input: Calling process source VA
+    unsigned long long Size;              // Input: Bytes to write
+    unsigned long long BytesWritten;      // Output: Actual bytes written
+} WRITE_PROC_MEM_REQUEST, * PWRITE_PROC_MEM_REQUEST;
+
+typedef struct _MAP_DRIVER_REQUEST {
+    unsigned long long PeBufferUserVA;    // Input: User-mode VA of raw PE file bytes
+    unsigned long long PeBufferSize;      // Input: Size of PE file in bytes
+    unsigned long long MappedBaseVA;      // Output: Kernel VA where driver was loaded
+    unsigned long long EntryPointVA;      // Output: Kernel VA of DriverEntry
+    long               EntryPointResult;  // Output: NTSTATUS returned by DriverEntry
+    unsigned long      Reserved;
+} MAP_DRIVER_REQUEST, * PMAP_DRIVER_REQUEST;
+
+typedef struct _UNMAP_DRIVER_REQUEST {
+    unsigned long long MappedBaseVA;      // Input: Kernel VA returned by IOCTL_MAP_DRIVER
+    unsigned long long ImageSize;         // Input: Size to free (0 = use SizeOfImage from PE header)
+} UNMAP_DRIVER_REQUEST, * PUNMAP_DRIVER_REQUEST;
+
+// 17. CPUID — __cpuid (SubFunctionId=0) or __cpuidex (SubFunctionId=ECX sub-leaf)
+typedef struct _CPUID_REQUEST {
+    unsigned long FunctionId;             // Input: EAX leaf
+    unsigned long SubFunctionId;          // Input: ECX sub-leaf (0 for basic __cpuid)
+    unsigned long Eax;                    // Output
+    unsigned long Ebx;                    // Output
+    unsigned long Ecx;                    // Output
+    unsigned long Edx;                    // Output
+} CPUID_REQUEST, * PCPUID_REQUEST;
 
 // 13. Map / Re-Map Physical Memory via MmMapIoSpace -> User-Mode VA
 typedef struct _MAP_IOSPACE_REQUEST {
@@ -172,4 +211,19 @@ typedef struct _GET_EPROCESS_REQUEST {
     unsigned long Reserved;               // Explicit 8-byte alignment padding
     unsigned long long EprocessAddress;   // Output: Kernel virtual address of EPROCESS
 } GET_EPROCESS_REQUEST, * PGET_EPROCESS_REQUEST;
+
+// 18. Allocate Kernel Pool Memory (NonPaged)
+typedef struct _ALLOC_POOL_REQUEST {
+    unsigned long long Size;              // Input: Byte count to allocate
+    unsigned long PoolTag;                // Input: 4-byte pool tag (e.g., 'hlpK')
+    unsigned long Reserved;               // Explicit 8-byte alignment padding
+    unsigned long long KernelAddress;     // Output: Kernel VA of allocated block
+} ALLOC_POOL_REQUEST, * PALLOC_POOL_REQUEST;
+
+// 19. Free Kernel Pool Memory
+typedef struct _FREE_POOL_REQUEST {
+    unsigned long long KernelAddress;     // Input: Kernel VA returned by IOCTL_ALLOC_POOL
+    unsigned long PoolTag;                // Input: Pool tag used during allocation
+    unsigned long Reserved;               // Explicit 8-byte alignment padding
+} FREE_POOL_REQUEST, * PFREE_POOL_REQUEST;
 #pragma pack(pop)

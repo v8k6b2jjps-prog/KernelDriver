@@ -78,7 +78,7 @@ function Invoke-KernelFunctionAtVa {
     if ($FunctionVA -eq 0) { throw "FunctionVA cannot be 0." }
     if ($Args.Count -gt 12) { throw "IOCTL_CALL_KERNEL_VA supports at most 12 arguments (received $($Args.Count))." }
 
-    $argCount = [Int32]$Args.Count
+    $argCount = if ($Args) { [Int32]$Args.Count } else { 0 }
     $inOutPtr = New-IntPtr -Size 120
 
     try {
@@ -109,13 +109,13 @@ function Invoke-KernelFunctionAtVa {
 
 # IOCTL_WALK_PAGE_TABLES (0x80F -> 0x22203C) | Size: 80 bytes
 function Resolve-PageTableWalk {
-    [CmdletBinding(DefaultParameterSetName = 'UInt64')]
+    [CmdletBinding(DefaultParameterSetName = 'Int64')]
     param(
         [Parameter(Mandatory = $true)]
         [IntPtr]$Handle,
 
-        [Parameter(Mandatory = $true, ParameterSetName = 'UInt64', Position = 0)]
-        [UInt64]$VA = 0,
+        [Parameter(Mandatory = $true, ParameterSetName = 'Default', Position = 0)]
+        [Int64]$VA = 0,
 
         [Parameter(Mandatory = $true, ParameterSetName = 'Int32', Position = 0)]
         [Int32]$VA32 = 0,
@@ -134,9 +134,9 @@ function Resolve-PageTableWalk {
     Assert-KernelHandle $Handle
 
     switch ($PSCmdlet.ParameterSetName) {
-        'Int32'  { $VA = [UInt64]([UInt32]$VA32) }
-        'Int64'  { $VA = [BitConverter]::ToUInt64([BitConverter]::GetBytes([Int64]$VA64), 0) }
-        'IntPtr' { $VA = [BitConverter]::ToUInt64([BitConverter]::GetBytes([Int64]$VAPtr), 0) }
+        'Int32'  { $VA = [Int64]([Int32]$VA32) }
+        'Int64'  { $VA = [BitConverter]::ToInt64([BitConverter]::GetBytes([Int64]$VA64), 0) }
+        'IntPtr' { $VA = [BitConverter]::ToInt64([BitConverter]::GetBytes([Int64]$VAPtr), 0) }
     }
 
     $vaInt64  = [BitConverter]::ToInt64([BitConverter]::GetBytes($VA), 0)
@@ -184,10 +184,42 @@ function Resolve-PageTableWalk {
         Free-IntPtr $inOutPtr -Method Auto
     }
 }
+
+# IOCTL_CPUID (0x817 -> 0x22205C) | Size: 24 bytes
+function Invoke-Cpuid {
+    param(
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [Parameter(Mandatory)][Int32]$FunctionId,
+        [Int32]$SubFunctionId = 0
+    )
+    Assert-KernelHandle $Handle
+
+    $inOutPtr = New-IntPtr -Size 24
+    try {
+        [Marshal]::WriteInt32($inOutPtr, 0, $FunctionId)
+        [Marshal]::WriteInt32($inOutPtr, 4, $SubFunctionId)
+
+        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x22205C -InOutPtr $inOutPtr -InputSize 24 -OutputSize 24
+
+        [PSCustomObject]@{
+            FunctionId    = $FunctionId
+            SubFunctionId = $SubFunctionId
+            EAX           = [Int32][Marshal]::ReadInt32($inOutPtr, 8)
+            EBX           = [Int32][Marshal]::ReadInt32($inOutPtr, 12)
+            ECX           = [Int32][Marshal]::ReadInt32($inOutPtr, 16)
+            EDX           = [Int32][Marshal]::ReadInt32($inOutPtr, 20)
+            Status        = $status
+        }
+    }
+    finally {
+        Free-IntPtr $inOutPtr -Method Auto
+    }
+}
 #endregion
 
 #region Process
-# IOCTL_READ_PROCESS_MEM (0x806 -> 0x222018) | Size: 40 bytes
+# IOCTL_READ_PROCESS_MEM (0x806 -> 0x222018)  | Size: 40 bytes
+# IOCTL_WRITE_PROCESS_MEM (0x814 -> 0x222050) | Size: 40 bytes
 function Read-ProcessMemory {
     param(
         [Parameter(Mandatory)][IntPtr]$Handle,
@@ -231,6 +263,42 @@ function Read-ProcessMemory {
     }
     finally {
         Free-IntPtr $localRecvBuf -Method Auto
+        Free-IntPtr $inOutPtr -Method Auto
+    }
+}
+function Write-ProcessMemory {
+    param(
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [Parameter(Mandatory)][Int32]$ProcessId,
+        [Parameter(Mandatory)][Int64]$TargetAddress,
+        [Parameter(Mandatory)][Byte[]]$Bytes
+    )
+    Assert-KernelHandle $Handle
+    if ($Bytes.Length -eq 0) { throw "Bytes array cannot be empty." }
+
+    $srcBuf   = New-IntPtr -Size $Bytes.Length
+    $inOutPtr = New-IntPtr -Size 40 -TypeSize ([Int32], [Int32], [Int64], [Int64], [Int64], [Int64]) -Values (
+        $ProcessId,
+        0,
+        $TargetAddress,
+        [Int64]$srcBuf.ToInt64(),
+        [Int64]$Bytes.Length,
+        0
+    )
+    try {
+        [Marshal]::Copy($Bytes, 0, $srcBuf, $Bytes.Length)
+        $status       = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222050 -InOutPtr $inOutPtr -InputSize 40 -OutputSize 40
+        $bytesWritten = [Int64][Marshal]::ReadInt64($inOutPtr, 32)
+
+        [PSCustomObject]@{
+            ProcessId    = $ProcessId
+            TargetAddress = $TargetAddress
+            BytesWritten = $bytesWritten
+            Status       = $status
+        }
+    }
+    finally {
+        Free-IntPtr $srcBuf -Method Auto
         Free-IntPtr $inOutPtr -Method Auto
     }
 }
@@ -279,6 +347,116 @@ function Get-ProcessEprocess {
     }
     finally {
         Free-IntPtr $inOutPtr -Method Auto
+    }
+}
+
+$script:PsProtectionOffset = 0
+function Find-PsProtectionOffset {
+    $build = [int](Get-CimInstance Win32_OperatingSystem).BuildNumber
+    $script:PsProtectionOffset = switch ($true) {
+        ($build -ge 26100) { 0x5FA; break }
+        ($build -ge 19041) { 0x87A; break }
+        ($build -ge 18362) { 0x6FA; break }
+        ($build -ge 17134) { 0x6CA; break }
+        ($build -ge 14393) { 0x6C2; break }
+        ($build -ge 10240) { 0x6AA; break }
+        default            { 0x87A }
+    }
+}
+function Get-ProcessProtection {
+    param(
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [Parameter(Mandatory)][Int32]$ProcessId
+    )
+    Assert-KernelHandle $Handle
+
+    if ($script:PsProtectionOffset -eq 0) { Find-PsProtectionOffset }
+
+    $eproc = Get-ProcessEprocess -Handle $Handle -ProcessId $ProcessId
+    if (-not $eproc.Status.Success) { throw "Failed to get EPROCESS for PID $ProcessId : 0x$($eproc.Status.NTSTATUS)" }
+
+    $protAddr = [Int64]$eproc.EprocessAddress + $script:PsProtectionOffset
+
+    $readResult = Read-KernelVaToUserAlloc -Handle $Handle -TargetVA $protAddr -Size 1
+    if (-not $readResult.Status.Success) { throw "Failed to read PS_PROTECTION: 0x$($readResult.Status.NTSTATUS)" }
+
+    $protByte = 0
+    try { $protByte = [Marshal]::ReadByte([IntPtr]$readResult.AllocatedUserPtr) }
+    finally { Free-IntPtr ([IntPtr]$readResult.AllocatedUserPtr) -Method NtHandle }
+
+    $signerInt = ($protByte -shr 4) -band 0x0F
+    $typeInt   = $protByte -band 0x0F
+
+    $signerNames = @('None','Authenticode','CodeGen','Antimalware','Lsa','Windows','WinTcb','WinSystem','App')
+    $typeNames   = @('None','PPL','PP')
+
+    [PSCustomObject]@{
+        ProcessId        = $ProcessId
+        EprocessAddress  = '0x{0:X16}' -f ([Int64]$eproc.EprocessAddress)
+        ProtectionOffset = '0x{0:X}' -f $script:PsProtectionOffset
+        ProtectionByte   = '0x{0:X2}' -f $protByte
+        Signer           = if ($signerInt -lt $signerNames.Count) { $signerNames[$signerInt] } else { "Unknown ($signerInt)" }
+        Type             = if ($typeInt -lt $typeNames.Count) { $typeNames[$typeInt] } else { "Unknown ($typeInt)" }
+        SignerValue      = $signerInt
+        TypeValue        = $typeInt
+    }
+}
+
+function Set-ProcessProtection {
+    param(
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [Parameter(Mandatory)][Int32]$ProcessId,
+        [ValidateSet('None','Authenticode','CodeGen','Antimalware','Lsa','Windows','WinTcb','WinSystem','App')]
+        [string]$Signer = 'None',
+        [ValidateSet('None','PPL','PP')]
+        [string]$Type = 'None'
+    )
+    Assert-KernelHandle $Handle
+    if ($ProcessId -le 4) { throw "Cannot modify System/Idle process protection." }
+
+    if ($script:PsProtectionOffset -eq 0) { Find-PsProtectionOffset }
+
+    $signerInt = switch ($Signer) {
+        'Authenticode' { 1 } 'CodeGen' { 2 } 'Antimalware' { 3 }
+        'Lsa' { 4 } 'Windows' { 5 } 'WinTcb' { 6 }
+        'WinSystem' { 7 } 'App' { 8 } default { 0 }
+    }
+    $typeInt = switch ($Type) { 'PPL' { 1 } 'PP' { 2 } default { 0 } }
+
+    $eproc = Get-ProcessEprocess -Handle $Handle -ProcessId $ProcessId
+    if (-not $eproc.Status.Success) { throw "Failed to get EPROCESS for PID $ProcessId : 0x$($eproc.Status.NTSTATUS)" }
+
+    $protAddr = [Int64]$eproc.EprocessAddress + $script:PsProtectionOffset
+
+    $readResult = Read-KernelVaToUserAlloc -Handle $Handle -TargetVA $protAddr -Size 1
+    if (-not $readResult.Status.Success) { throw "Failed to read PS_PROTECTION: 0x$($readResult.Status.NTSTATUS)" }
+
+    $origByte = 0
+    try { $origByte = [Marshal]::ReadByte([IntPtr]$readResult.AllocatedUserPtr) }
+    finally { Free-IntPtr ([IntPtr]$readResult.AllocatedUserPtr) -Method NtHandle }
+
+    $newByte = [byte](($signerInt -shl 4) -bor $typeInt)
+
+    Write-Host ("Setting protection for PID {0} at 0x{1:X16} : 0x{2:X2} -> 0x{3:X2}" -f `
+        $ProcessId, ([Int64]$protAddr), $origByte, $newByte) -ForegroundColor Cyan
+
+    $writeResult = Write-KernelVaMemory -Handle $Handle -TargetVA $protAddr -Bytes @($newByte)
+
+    if ($writeResult.Status.Success) {
+        Write-Host "Protection updated successfully." -ForegroundColor Green
+    } else {
+        Write-Host "Write failed: 0x$($writeResult.Status.NTSTATUS)" -ForegroundColor Red
+    }
+
+    [PSCustomObject]@{
+        ProcessId        = $ProcessId
+        EprocessAddress  = '0x{0:X16}' -f ([Int64]$eproc.EprocessAddress)
+        ProtectionOffset = '0x{0:X}' -f $script:PsProtectionOffset
+        OriginalByte     = '0x{0:X2}' -f $origByte
+        NewByte          = '0x{0:X2}' -f $newByte
+        Signer           = $Signer
+        Type             = $Type
+        Status           = $writeResult.Status.Success
     }
 }
 #endregion
@@ -387,8 +565,9 @@ function Write-CpuMsr {
 }
 #endregion
 
-#region Map & UnMap
+#region Map & Alloc
 # IOCTL_MAP_PHYSICAL_MEM (0x803 -> 0x22200C) | Size: 24 bytes
+# IOCTL_UNMAP_PHYSICAL_MEM (0x804 -> 0x222010) | Size: 8 bytes
 function Map-PhysicalMemoryView {
     param(
         [Parameter(Mandatory)][IntPtr]$Handle,
@@ -413,8 +592,6 @@ function Map-PhysicalMemoryView {
         Free-IntPtr $inOutPtr -Method Auto
     }
 }
-
-# IOCTL_UNMAP_PHYSICAL_MEM (0x804 -> 0x222010) | Size: 8 bytes
 function Unmap-PhysicalMemoryView {
     param(
         [Parameter(Mandatory)][IntPtr]$Handle,
@@ -436,6 +613,7 @@ function Unmap-PhysicalMemoryView {
 }
 
 # IOCTL_MAP_IO_SPACE (0x810 -> 0x222040) | Size: 48 bytes
+# IOCTL_UNMAP_IO_SPACE (0x811 -> 0x222044) | Size: 16 bytes
 function Map-IoSpaceView {
     param(
         [Parameter(Mandatory)][IntPtr]$Handle,
@@ -478,8 +656,6 @@ function Map-IoSpaceView {
         Free-IntPtr $inOutPtr -Method Auto
     }
 }
-
-# IOCTL_UNMAP_IO_SPACE (0x811 -> 0x222044) | Size: 16 bytes
 function Unmap-IoSpaceView {
     param(
         [Parameter(Mandatory)][IntPtr]$Handle,
@@ -494,6 +670,71 @@ function Unmap-IoSpaceView {
         [PSCustomObject]@{
             MappedUserAddress = $MappedUserAddress
             Status            = $status
+        }
+    }
+    finally {
+        Free-IntPtr $inOutPtr -Method Auto
+    }
+}
+
+# IOCTL_ALLOC_POOL (0x818 -> 0x222060) | Size: 24 bytes
+# IOCTL_FREE_POOL (0x819 -> 0x222064) | Size: 16 bytes
+function New-KernelPoolAlloc {
+    param(
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [Parameter(Mandatory)][Int64]$Size,
+        [string]$PoolTag = 'hlpK'
+    )
+    Assert-KernelHandle $Handle
+
+    # Convert 4-char tag to ULONG (little-endian)
+    $tagBytes = [System.Text.Encoding]::ASCII.GetBytes($PoolTag.PadRight(4).Substring(0,4))
+    $tagVal   = [BitConverter]::ToInt32($tagBytes, 0)
+
+    $inOutPtr = New-IntPtr -Size 24
+    try {
+        [Marshal]::WriteInt64($inOutPtr, 0, [Int64]$Size)         # Size (offset 0)
+        [Marshal]::WriteInt32($inOutPtr, 8, [Int32]$tagVal)       # PoolTag (offset 8)
+        # Reserved at offset 12 = 0
+        # KernelAddress output at offset 16
+
+        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222060 -InOutPtr $inOutPtr -InputSize 24 -OutputSize 24
+
+        $kernelAddr = [Marshal]::ReadInt64($inOutPtr, 16)
+
+        [PSCustomObject]@{
+            Size          = $Size
+            PoolTag       = $PoolTag
+            KernelAddress = $kernelAddr
+            Status        = $status
+        }
+    }
+    finally {
+        Free-IntPtr $inOutPtr -Method Auto
+    }
+}
+function Free-KernelPoolAlloc {
+    param(
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [Parameter(Mandatory)][Int64]$KernelAddress,
+        [string]$PoolTag = 'hlpK'
+    )
+    Assert-KernelHandle $Handle
+
+    $tagBytes = [System.Text.Encoding]::ASCII.GetBytes($PoolTag.PadRight(4).Substring(0,4))
+    $tagVal   = [BitConverter]::ToInt32($tagBytes, 0)
+
+    $inOutPtr = New-IntPtr -Size 16
+    try {
+        [Marshal]::WriteInt64($inOutPtr, 0, $KernelAddress)       # KernelAddress (offset 0)
+        [Marshal]::WriteInt32($inOutPtr, 8, [Int32]$tagVal)       # PoolTag (offset 8)
+
+        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222064 -InOutPtr $inOutPtr -InputSize 16 -OutputSize 0
+
+        [PSCustomObject]@{
+            KernelAddress = $KernelAddress
+            PoolTag       = $PoolTag
+            Status        = $status
         }
     }
     finally {
@@ -679,6 +920,72 @@ function Write-PhysicalMemory {
 }
 #endregion
 
+#region Driver
+# IOCTL_MAP_DRIVER (0x815 -> 0x222054) | Size: 32 bytes
+function Load-MappedDriver {
+    param(
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [Parameter(Mandatory)][string]$DriverPath
+    )
+    Assert-KernelHandle $Handle
+    if (-not (Test-Path $DriverPath)) { throw "File not found: $DriverPath" }
+
+    $peBytes = [IO.File]::ReadAllBytes($DriverPath)
+    if ($peBytes.Length -lt 64) { throw "File too small to be a valid PE." }
+
+    $peBuf = New-IntPtr -Size $peBytes.Length
+    $inOutPtr = New-IntPtr -Size 32
+    try {
+        [Marshal]::Copy($peBytes, 0, $peBuf, $peBytes.Length)
+
+        [Marshal]::WriteInt64($inOutPtr, 0,  [Int64]$peBuf.ToInt64())
+        [Marshal]::WriteInt64($inOutPtr, 8,  [Int64]$peBytes.Length)
+        [Marshal]::WriteInt64($inOutPtr, 16, 0)  # MappedBaseVA out
+        [Marshal]::WriteInt64($inOutPtr, 24, 0)  # EntryPointVA out (packed with EntryPointResult)
+
+        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222054 -InOutPtr $inOutPtr -InputSize 32 -OutputSize 32
+
+        $mappedBase    = [Int64][Marshal]::ReadInt64($inOutPtr, 16)
+        $entryPointVA  = [Int64][Marshal]::ReadInt64($inOutPtr, 24)
+        $entryResult   = [Int32][Marshal]::ReadInt32($inOutPtr, 32 - 8)  # offset 24 is EntryPointVA(8) then EntryPointResult(4)
+
+        [PSCustomObject]@{
+            DriverPath       = $DriverPath
+            PeSize           = $peBytes.Length
+            MappedBaseVA     = $mappedBase
+            EntryPointVA     = $entryPointVA
+            EntryPointResult = ('0x{0:X8}' -f [Int32]$entryResult)
+            Status           = $status
+        }
+    }
+    finally {
+        Free-IntPtr $peBuf -Method Auto
+        Free-IntPtr $inOutPtr -Method Auto
+    }
+}
+
+# IOCTL_UNMAP_DRIVER (0x816 -> 0x222058) | Size: 16 bytes
+function Unload-MappedDriver {
+    param(
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [Parameter(Mandatory)][Int64]$MappedBaseVA
+    )
+    Assert-KernelHandle $Handle
+
+    $inOutPtr = New-IntPtr -Size 16 -TypeSize ([Int64], [Int64]) -Values ($MappedBaseVA, 0)
+    try {
+        $status = Invoke-IoctlCall -Mode 0 -FileHandle $Handle -IoCtrlCode 0x222058 -InOutPtr $inOutPtr -InputSize 16 -OutputSize 0
+        [PSCustomObject]@{
+            MappedBaseVA = $MappedBaseVA
+            Status       = $status
+        }
+    }
+    finally {
+        Free-IntPtr $inOutPtr -Method Auto
+    }
+}
+#endregion
+
 Clear-Host
 Write-Host
 
@@ -786,5 +1093,188 @@ $ptValue   = [System.BitConverter]::ToInt64($ptBytes, 0)
 Write-Host ("  [+] Read VA / PA   : VA 0x{0:X16} = {1} | PA 0x{2:X} = {3}" -f $va, $vaValue, $paInfo.PhysicalAddress, $paValue)
 Write-Host ("  [+] Page Walk      : CR3 0x{0:X} | Page {1} | PA 0x{2:X} = {3}" -f $ptInfo.CR3, $ptInfo.PageSize, $ptInfo.PhysicalAddress, $ptValue)
 Write-Host
+
+# ---------------------------------------------------------------------------
+# Cpu Msr Test
+# ---------------------------------------------------------------------------
+
+function Fmt($val) { '0x' + ([Int64]$val).ToString('X16') }
+
+# Vendor String (leaf 0)
+$leaf0 = Invoke-Cpuid -Handle $hFile -FunctionId 0
+$maxLeaf = $leaf0.EAX
+
+$vendorBytes = [byte[]]::new(12)
+[BitConverter]::GetBytes([Int32]$leaf0.EBX).CopyTo($vendorBytes, 0)
+[BitConverter]::GetBytes([Int32]$leaf0.EDX).CopyTo($vendorBytes, 4)
+[BitConverter]::GetBytes([Int32]$leaf0.ECX).CopyTo($vendorBytes, 8)
+$vendor = [Text.Encoding]::ASCII.GetString($vendorBytes)
+
+# Brand String (leaves 0x80000002..0x80000004)
+$brandBytes = [byte[]]::new(48)
+for ($i = 0; $i -lt 3; $i++) {
+    $leaf = Invoke-Cpuid -Handle $hFile -FunctionId (0x80000002 + $i)
+    [BitConverter]::GetBytes([Int32]$leaf.EAX).CopyTo($brandBytes, $i * 16 + 0)
+    [BitConverter]::GetBytes([Int32]$leaf.EBX).CopyTo($brandBytes, $i * 16 + 4)
+    [BitConverter]::GetBytes([Int32]$leaf.ECX).CopyTo($brandBytes, $i * 16 + 8)
+    [BitConverter]::GetBytes([Int32]$leaf.EDX).CopyTo($brandBytes, $i * 16 + 12)
+}
+$brand = [Text.Encoding]::ASCII.GetString($brandBytes).Trim("`0").Trim()
+
+# Signature (leaf 1) — Family / Model / Stepping
+$leaf1   = Invoke-Cpuid -Handle $hFile -FunctionId 1
+$eax     = [Int32]$leaf1.EAX
+$stepping = $eax -band 0xF
+$baseModel  = ($eax -shr 4) -band 0xF
+$baseFamily = ($eax -shr 8) -band 0xF
+$extModel   = ($eax -shr 16) -band 0xF
+$extFamily  = ($eax -shr 20) -band 0xFF
+
+$family = if ($baseFamily -eq 0xF) { $baseFamily + $extFamily } else { $baseFamily }
+$model  = if ($baseFamily -in @(0x6, 0xF)) { ($extModel -shl 4) + $baseModel } else { $baseModel }
+
+# Feature Flags (leaf 1)
+$edx = [Int32]$leaf1.EDX
+$ecx = [Int32]$leaf1.ECX
+$features = @()
+if ($edx -band (1 -shl 25)) { $features += 'SSE' }
+if ($edx -band (1 -shl 26)) { $features += 'SSE2' }
+if ($ecx -band (1 -shl  0)) { $features += 'SSE3' }
+if ($ecx -band (1 -shl  9)) { $features += 'SSSE3' }
+if ($ecx -band (1 -shl 19)) { $features += 'SSE4.1' }
+if ($ecx -band (1 -shl 20)) { $features += 'SSE4.2' }
+if ($ecx -band (1 -shl 28)) { $features += 'AVX' }
+if ($ecx -band (1 -shl 25)) { $features += 'AES-NI' }
+if ($ecx -band (1 -shl  5)) { $features += 'VMX' }
+if ($edx -band (1 -shl  4)) { $features += 'TSC' }
+if ($edx -band (1 -shl 23)) { $features += 'MMX' }
+
+# Extended Features (leaf 7, sub-leaf 0)
+$leaf7 = Invoke-Cpuid -Handle $hFile -FunctionId 7 -SubFunctionId 0
+$ebx7  = [Int32]$leaf7.EBX
+if ($ebx7 -band (1 -shl  5)) { $features += 'AVX2' }
+if ($ebx7 -band (1 -shl 16)) { $features += 'AVX-512F' }
+
+# Core / Thread Count (leaf 1)
+$logicalPerPkg = ($leaf1.EBX -shr 16) -band 0xFF
+
+
+# Print
+Write-Host
+Write-Host "  [+] CPU Vendor     : $vendor"
+Write-Host "  [+] CPU Brand      : $brand"
+Write-Host "  [+] Family/Model   : Family $family, Model $model, Stepping $stepping"
+Write-Host "  [+] Max CPUID Leaf : 0x$($maxLeaf.ToString('X'))"
+Write-Host "  [+] Logical CPUs   : $logicalPerPkg (per package)"
+Write-Host "  [+] Features       : $($features -join ', ')"
+Write-Host
+
+Write-Host "`n=== CPU System Table MSRs ===" -ForegroundColor Cyan
+
+$lstar = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000082
+Write-Host "[+] LSTAR (SYSCALL RIP)    : $(Fmt $lstar.Value)"
+
+$star  = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000081
+Write-Host "[+] STAR  (SYSCALL CS/SS)  : $(Fmt $star.Value)"
+
+$cstar = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000083
+Write-Host "[+] CSTAR (SYSCALL32 RIP)  : $(Fmt $cstar.Value)"
+
+$sfmask = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000084
+Write-Host "[+] FMASK (SYSCALL RFLAGS) : $(Fmt $sfmask.Value)"
+
+$gsBase  = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000101
+Write-Host "`n[+] GS_BASE (kernel KPCR)  : $(Fmt $gsBase.Value)"
+
+$kgsBase = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000102
+Write-Host "[+] KERNEL_GS_BASE (swap)  : $(Fmt $kgsBase.Value)"
+
+$fsBase  = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000100
+Write-Host "[+] FS_BASE                : $(Fmt $fsBase.Value)"
+
+$sysCs  = Read-CpuMsr -Handle $hFile -MsrIndex 0x174
+$sysEsp = Read-CpuMsr -Handle $hFile -MsrIndex 0x175
+$sysEip = Read-CpuMsr -Handle $hFile -MsrIndex 0x176
+Write-Host "`n[+] SYSENTER_CS            : $(Fmt $sysCs.Value)"
+Write-Host "[+] SYSENTER_ESP           : $(Fmt $sysEsp.Value)"
+Write-Host "[+] SYSENTER_EIP           : $(Fmt $sysEip.Value)"
+
+$efer = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000080
+Write-Host "`n[+] EFER                   : $(Fmt $efer.Value)"
+Write-Host "    SYSCALL (SCE)          : $($efer.Value -band 1)"
+Write-Host "    Long Mode (LME)        : $(($efer.Value -shr 8) -band 1)"
+Write-Host "    Long Mode Active       : $(($efer.Value -shr 10) -band 1)"
+Write-Host "    NX Enable              : $(($efer.Value -shr 11) -band 1)"
+
+# 1. Get KPCR from GS_BASE
+$gs = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000101
+Write-Host "[+] KPCR (GS_BASE): $(Fmt $gs.Value)"
+
+# 2. Read IdtBase from KPCR+0x38
+$idtResult = Read-KernelVaToUserAlloc -Handle $hFile -TargetVA ([IntPtr]::Add($gs.Value, 0x38)) -Size 8
+$idtBase = [Int64][Marshal]::ReadInt64($idtResult.AllocatedUserPtr, 0)
+Write-Host "[+] IDT Base      : $(Fmt $idtBase)`n"
+
+# 3. Also read GDT and TSS while we're here
+$gdtResult = Read-KernelVaToUserAlloc -Handle $hFile -TargetVA ([IntPtr]::Add($gs.Value, 0x40)) -Size 8
+$gdtBase = [Int64][Marshal]::ReadInt64($gdtResult.AllocatedUserPtr, 0)
+Write-Host "[+] GDT Base      : $(Fmt $gdtBase)"
+
+$tssResult = Read-KernelVaToUserAlloc -Handle $hFile -TargetVA ([IntPtr]::Add($gs.Value, 0x48)) -Size 8
+$tssBase = [Int64][Marshal]::ReadInt64($tssResult.AllocatedUserPtr, 0)
+Write-Host "[+] TSS Base      : $(Fmt $tssBase)`n"
+
+# 4. Parse IDT entries (each = 16 bytes)
+$names = @{
+    0x00 = '#DE Divide Error'
+    0x01 = '#DB Debug'
+    0x02 = 'NMI'
+    0x03 = '#BP Breakpoint'
+    0x04 = '#OF Overflow'
+    0x05 = '#BR Bound Range'
+    0x06 = '#UD Invalid Opcode'
+    0x07 = '#NM Device N/A'
+    0x08 = '#DF Double Fault'
+    0x0A = '#TS Invalid TSS'
+    0x0B = '#NP Segment Not Present'
+    0x0C = '#SS Stack Fault'
+    0x0D = '#GP General Protection'
+    0x0E = '#PF Page Fault'
+    0x12 = '#MC Machine Check'
+    0x2C = 'Assertion'
+    0x2F = 'Spurious Int'
+}
+
+# Read first 48 IDT entries (48 * 16 = 768 bytes)
+$count = 48
+$idtData = Read-KernelVaToUserAlloc -Handle $hFile -TargetVA $idtBase -Size ($count * 16)
+
+Write-Host "=== IDT Entries ===" -ForegroundColor Cyan
+Write-Host ("{0,-6} {1,-28} {2,-20} {3}" -f "Vec", "Name", "Handler", "IST")
+Write-Host ("-" * 70)
+
+for ($i = 0; $i -lt $count; $i++) {
+    $off = $i * 16
+    $lo   = [Int32][Marshal]::ReadInt16($idtData.AllocatedUserPtr, $off) -band 0xFFFF
+    $sel  = [Int32][Marshal]::ReadInt16($idtData.AllocatedUserPtr, $off + 2) -band 0xFFFF
+    $ist  = [Marshal]::ReadByte($idtData.AllocatedUserPtr, $off + 4) -band 0x7
+    $mid  = [Int32][Marshal]::ReadInt16($idtData.AllocatedUserPtr, $off + 6) -band 0xFFFF
+    $hi   = [Int64][Int32][Marshal]::ReadInt32($idtData.AllocatedUserPtr, $off + 8)
+
+    $handler = ($hi -shl 32) -bor ($mid -shl 16) -bor $lo
+
+    $name = if ($names.ContainsKey($i)) { $names[$i] } else { "-" }
+
+    if ($handler -ne 0) {
+        $istStr = if ($ist -gt 0) { "IST$ist" } else { "-" }
+        Write-Host ("{0,-6} {1,-28} {2,-20} {3}" -f "0x$($i.ToString('X2'))", $name, (Fmt $handler), $istStr)
+    }
+}
+
+foreach ($ptr in @($idtResult, $gdtResult, $tssResult, $idtData)) {
+    if ($ptr -and $ptr.AllocatedUserPtr -ne [IntPtr]::Zero) {
+        Free-IntPtr $ptr.AllocatedUserPtr -Method NtHandle
+    }
+}
 
 Free-IntPtr $hFile -Method NtHandle
