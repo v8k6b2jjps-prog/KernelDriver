@@ -4,6 +4,51 @@ using namespace System.Runtime.InteropServices
 # Load PPLcontrol.ps1 Libary First Before use
 # Or replace helper's Call with your logic
 
+<#
+╔═══════════════════════════════════════════════════════════════════╗
+║               External Dependencies (PPLcontrol.ps1)              ║
+╠═══════════════════════════════════════════════════════════════════╣
+║                                                                   ║
+║  CORE IOCTL & MEMORY                                              ║
+║  ───────────────────                                              ║
+║    Invoke-IoctlCall        DeviceIoControl dispatch               ║
+║    New-IntPtr              Allocate unmanaged buffer (typed)      ║
+║    Free-IntPtr             Free unmanaged memory (Auto|NtHandle)  ║
+║                                                                   ║
+║  DISPLAY                                                          ║
+║  ───────                                                          ║
+║    Format-HexView          Hex dump for read operations           ║
+║                                                                   ║
+║  NATIVE STRINGS                                                   ║
+║  ──────────────                                                   ║
+║    Init-NativeString       Allocate UNICODE_STRING struct         ║
+║    Free-NativeString       Free UNICODE_STRING allocation         ║
+║                                                                   ║
+║  SYMBOL RESOLUTION                                                ║
+║  ─────────────────                                                ║
+║    Resolve-SymbolFromFile  Resolve exported RVA from PE on disk   ║
+║    Resolve-SymbolFromPdb   Resolve unexported RVA via PDB         ║
+║                                                                   ║
+║  ERROR HANDLING                                                   ║
+║  ──────────────                                                   ║
+║    Parse-ErrorMessage      Format NTSTATUS to readable string     ║
+║                                                                   ║
+║  DRIVER LOADING                                                   ║
+║  ──────────────                                                   ║
+║    Invoke-SeValidateImageHeaderHook   Patch SeValidateImageHeader ║
+║    Get-FileHandle                     Open handle to driver       ║
+║    Invoke-Driver                      Alt loader path (Win11)     ║
+║                                                                   ║
+║  TYPES & CLASSES                                                  ║
+║  ───────────────                                                  ║
+║    [PE+_IMAGE_DOS_HEADER]             DOS header struct           ║
+║    [PE+_IMAGE_NT_HEADERS64]           NT headers struct (x64)     ║
+║    [PE+_IMAGE_SECTION_HEADER]         Section header struct       ║
+║    $NtApi                             Native API (NtCreateFile)   ║
+║                                                                   ║
+╚═══════════════════════════════════════════════════════════════════╝
+#>
+
 # Demo Code with lot of samples
 <#
 $psTerminate  = 7373820 # From PDB, Windows 10.0.19044.7846
