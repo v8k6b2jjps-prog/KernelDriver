@@ -75,7 +75,7 @@ All IOCTLs: `FILE_DEVICE_UNKNOWN` · `METHOD_BUFFERED` · `FILE_ANY_ACCESS`
 
 ---
 
-## PowerShell-Only: Process Protection (PP/PPL)
+## PowerShell-Only
 
 These functions don't use a dedicated IOCTL — they compose existing primitives (`Get-ProcessEprocess` + `Read-KernelVaToUserAlloc` + `Write-KernelVaMemory`) to read and write the `PS_PROTECTION` byte in `EPROCESS`.
 
@@ -85,6 +85,9 @@ These functions don't use a dedicated IOCTL — they compose existing primitives
 | `Find-PsProtectionOffset` | Build-number lookup table for the `PS_PROTECTION` offset in `EPROCESS` (supports 10240 → 26100+) |
 | `Get-ProcessProtection` | Read current protection — returns Signer name, Type (None / PPL / PP), raw byte |
 | `Set-ProcessProtection` | Write new protection — ValidateSet tab-completion for Signer and Type, blocks PID ≤ 4 |
+| `Enum-Callback` | Enumerates or disables/removes kernel callbacks (`Process`, `Thread`, `ImageLoad`, `Registry`, `ObProcess`, `ObThread`) via PDB RVAs, exports, or `OB_CALLBACK_ENTRY` patching |
+| `Map-KernelAddress` | Remaps a kernel VA into a user-mode `VirtualAlloc` buffer by resolving its PA/PFN, patching the user PTE (`Present \| RW \| User \| NX`), and flushing TLB via `KeFlushSingleTb` |
+| `UnMap-KernelAddress` | Restores `OriginalPTE`, flushes TLB via `KeFlushSingleTb`, and frees the user buffer via `VirtualFree` |
 
 **Supported Signers:** `None` · `Authenticode` · `CodeGen` · `Antimalware` · `Lsa` · `Windows` · `WinTcb` · `WinSystem` · `App`
 
@@ -98,17 +101,6 @@ These functions don't use a dedicated IOCTL — they compose existing primitives
 | ≥ 17134 | `0x6CA` | Windows 10 1803 / 1809 |
 | ≥ 14393 | `0x6C2` | Windows 10 1607 / 1703 |
 | ≥ 10240 | `0x6AA` | Windows 10 1507 / 1511 |
-
-```powershell
-# Inspect what protection csrss.exe is running at
-Get-ProcessProtection -Handle $hFile -ProcessId (Get-Process csrss)[0].Id
-
-# Make a process unkillable (WinTcb-Light)
-Set-ProcessProtection -Handle $hFile -ProcessId $pid -Signer WinTcb -Type PPL
-
-# Strip protection
-Set-ProcessProtection -Handle $hFile -ProcessId $pid -Signer None -Type None
-```
 
 ---
 
@@ -157,6 +149,29 @@ $lstar = Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000082
 $pool = New-KernelPoolAlloc -Handle $hFile -Size 0x1000
 Write-KernelVaMemory -Handle $hFile -TargetVA $pool.KernelAddress -Bytes @(0xCC, 0xCC)
 Free-KernelPoolAlloc -Handle $hFile -KernelAddress $pool.KernelAddress
+
+# Inspect what protection csrss.exe is running at
+Get-ProcessProtection -Handle \$hFile -ProcessId (Get-Process csrss)[0].Id
+
+# Make a process unkillable (WinTcb-Light)
+Set-ProcessProtection -Handle $hFile -ProcessId$pid -Signer WinTcb -Type PPL
+
+# Strip protection
+Set-ProcessProtection -Handle $hFile -ProcessId$pid -Signer None -Type None
+
+# Enumerate or erase kernel callbacks
+Enum-Callback -Handle \$hFile -Type Process
+Enum-Callback -Handle \$hFile -Type Registry -Erase -Slot 1
+Enum-Callback -Handle \$hFile -Type ObProcess -Erase -Slot 0
+
+# Bind kernel VA into user space and restore on cleanup
+$bind = Map-KernelAddress -Handle $hFile -TargetVA $targetVA
+try {
+    $val = [Marshal]::ReadInt16($bind.Pointer)
+}
+finally {
+    UnMap-KernelAddress -BindResult $bind
+}
 
 # Cleanup
 Free-IntPtr $hFile -Method NtHandle

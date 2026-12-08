@@ -307,7 +307,9 @@ catch {
         @('SymInitialize',              'dbghelp.dll', [bool],   @([IntPtr], [string], [bool])),
         @('SymCleanup',                 'dbghelp.dll', [bool],   @([IntPtr])),
         @('SymLoadModuleEx',            'dbghelp.dll', [UInt64], @([IntPtr], [IntPtr], [string], [string], [UInt64], [UInt32], [IntPtr], [UInt32])),
-        @('SymFromName',                'dbghelp.dll', [bool],   @([IntPtr], [string], [IntPtr]))
+        @('SymFromName',                'dbghelp.dll', [bool],   @([IntPtr], [string], [IntPtr])),
+        @('VirtualAlloc',               'kernel32.dll', [IntPtr], @([IntPtr], [IntPtr], [UInt32], [UInt32])),
+        @('VirtualFree',                'kernel32.dll', [bool],   @([IntPtr], [IntPtr], [UInt32]))
     ) | % {
         $Module.DefinePInvokeMethod(($_[0]), ($_[1]), 22, 1, [Type]($_[2]), [Type[]]($_[3]), 1, 3).SetImplementationFlags(128)
     }
@@ -1447,6 +1449,108 @@ function Assert-KernelHandle {
         throw "Invalid KernelHelper handle (IntPtr.Zero)."
     }
 }
+function Get-KernelModuleList {
+    <#
+    .SYNOPSIS
+        Returns loaded kernel modules with base/end/name for VA->module resolution.
+        Uses $KHNtApi::RtlQueryModuleInformation (ntdll.dll).
+    #>
+    param([Parameter(Mandatory)][IntPtr]$Handle)
+
+    $entrySize = [UInt32]0x110
+    [UInt32]$reqSize = $entrySize * 512
+    $buf = [Marshal]::AllocHGlobal($reqSize)
+
+    try {
+        $status = $KHNtApi::RtlQueryModuleInformation([ref]$reqSize, $entrySize, $buf)
+        if ($status -ne 0) {
+            [Marshal]::FreeHGlobal($buf)
+            $reqSize = $entrySize * 1024
+            $buf = [Marshal]::AllocHGlobal($reqSize)
+            $status = $KHNtApi::RtlQueryModuleInformation([ref]$reqSize, $entrySize, $buf)
+            if ($status -ne 0) { throw ("RtlQueryModuleInformation failed: 0x{0:X8}" -f $status) }
+        }
+
+        $moduleCount = [Math]::Floor($reqSize / $entrySize)
+        $modules = [System.Collections.Generic.List[PSCustomObject]]::new($moduleCount)
+
+        for ($i = 0; $i -lt $moduleCount; $i++) {
+            $entry = [IntPtr]($buf.ToInt64() + ($i * $entrySize))
+
+            $imgBase  = [Int64][Marshal]::ReadInt64($entry, 0x00)
+            $imgSize  = [Int64][Marshal]::ReadInt32($entry, 0x08)
+            $fnameOff = [UInt16][Marshal]::ReadInt16($entry, 0x0C)
+            $fullPath = [Marshal]::PtrToStringAnsi([IntPtr]($entry.ToInt64() + 0x0E))
+
+            $shortName = if ($fnameOff -gt 0 -and $fnameOff -lt $fullPath.Length) {
+                $fullPath.Substring($fnameOff)
+            } elseif ($fullPath.Contains('\')) {
+                $fullPath.Substring($fullPath.LastIndexOf('\') + 1)
+            } else { $fullPath }
+
+            $modules.Add([PSCustomObject]@{
+                Name      = $shortName
+                ImageBase = $imgBase
+                ImageEnd  = $imgBase + $imgSize
+                ImageSize = $imgSize
+                FullPath  = $fullPath
+            })
+        }
+
+        return $modules
+    }
+    finally {
+        [Marshal]::FreeHGlobal($buf)
+    }
+}
+function Resolve-VaToModule {
+    param(
+        [Parameter(Mandatory)][Int64]$VA,
+        [Parameter(Mandatory)]$Modules
+    )
+    foreach ($m in $Modules) {
+        if ($VA -ge $m.ImageBase -and $VA -lt $m.ImageEnd) {
+            return $m.Name
+        }
+    }
+    return "Unknown"
+}
+#endregion
+#region Internal
+function Read-KernelSafe {
+    <#
+    .SYNOPSIS
+        Reads kernel memory into a managed byte[]. Does NOT free the driver pointer
+        (FreeHGlobal corrupts heap on driver-allocated memory  -  small leak is acceptable).
+    #>
+    param(
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [Parameter(Mandatory)][Int64]$VA,
+        [Parameter(Mandatory)][Int32]$Size
+    )
+    if ($VA -eq 0) { return $null }
+
+    $result = Read-KernelVaToUserAlloc -Handle $Handle -TargetVA $VA -Size $Size
+    if ($null -eq $result -or $result.AllocatedUserPtr -eq [IntPtr]::Zero) { return $null }
+
+    $bytes = New-Object Byte[] $Size
+    [Marshal]::Copy($result.AllocatedUserPtr, $bytes, 0, $Size)
+    return $bytes
+}
+function Read-KernelInt64Safe {
+    param(
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [Parameter(Mandatory)][Int64]$VA
+    )
+    $bytes = Read-KernelSafe -Handle $Handle -VA $VA -Size 8
+    if ($null -eq $bytes) { return 0L }
+    return [BitConverter]::ToInt64($bytes, 0)
+}
+function Get-Int64FromBytes {
+    param([byte[]]$Bytes, [int]$Offset)
+    if ($Offset + 8 -gt $Bytes.Length) { return 0L }
+    return [BitConverter]::ToInt64($Bytes, $Offset)
+}
 #endregion
 #region Helpers
 # IOCTL_GET_KERNEL_MODULE (0x80C -> 0x222030) | Size: 272 bytes
@@ -2176,6 +2280,278 @@ function Free-KernelPoolAlloc {
     finally {
         Release-IntPtr $inOutPtr -Method Auto
     }
+}
+#endregion
+#region Bind
+function Map-KernelAddress {
+<#
+.SYNOPSIS
+    Remaps a kernel virtual address into user-mode memory via PTE manipulation.
+
+.DESCRIPTION
+    Uses KernelHelper driver IOCTLs to:
+1. Resolve target kernel VA to physical address
+2. Allocate a user-mode buffer and walk its page tables
+3. Derive the PTE's physical address from the PDE
+4. Map the PTE into user space via Map-PhysicalMemoryView
+5. Overwrite the PTE to point at the kernel page's PFN
+6. Flush the TLB entry via KeFlushSingleTb
+
+    Returns a cleanup package for UnMap-KernelAddress.
+
+.PARAMETER Handle
+    Open handle to the KernelHelper driver.
+
+.PARAMETER TargetVA
+    Kernel virtual address to map into user space.
+
+.PARAMETER RegionSize
+    Size of user buffer to allocate (default 0x1000 = one page).
+#>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [IntPtr]$Handle,
+
+        [Parameter(Mandatory)]
+        [Int64]$TargetVA,
+
+        [Int64]$RegionSize = 0x1000
+    )
+
+    # -- Constants ---------------------------------------------
+    $PFN_MASK  = [Int64]0x0000FFFFFFFFF000
+    $NX_BIT    = [Int64]0x8000000000000000
+    $PTE_FLAGS = [Int64]0x07          # Present | RW | User
+
+    $MEM_COMMIT  = [Int32]0x1000
+    $MEM_RESERVE = [Int32]0x2000
+    $MEM_RELEASE = [Int32]0x8000
+    $PAGE_READWRITE = [Int32]0x04
+    $currentPID = [Int32](Get-Process -Id $PID).Id
+
+    # ==========================================================
+    #  Step 1 - Resolve target kernel VA -> physical address
+    # ==========================================================
+
+    $targetResult = Convert-VirtualToPhysicalAddress `
+        -Handle $Handle -VirtualAddress $TargetVA `
+        -ProcessId 4 -LockPage $false
+
+    $targetPA = [Int64]$targetResult.PhysicalAddress
+    if ($targetPA -eq 0) {
+        throw "[Bind] FAILED - cannot resolve PA for target VA 0x$($TargetVA.ToString('X16'))"
+    }
+
+    $targetPFN = [Int64]($targetPA -band $PFN_MASK)
+
+    # ==========================================================
+    #  Step 2 - Allocate user buffer + touch every page
+    # ==========================================================
+
+    $BaseVA = $KHNtApi::VirtualAlloc(
+        [IntPtr]::Zero,
+        [IntPtr]::new($RegionSize),
+        ($MEM_COMMIT -bor $MEM_RESERVE),
+        $PAGE_READWRITE
+    )
+
+    if ($BaseVA -eq [IntPtr]::Zero) {
+        throw "[Bind] FAILED - VirtualAlloc returned NULL"
+    }
+
+    $userVA = [Int64]$BaseVA
+
+    # Touch every page to force PTE materialization
+    for ($off = 0; $off -lt [int]$RegionSize; $off += 0x1000) {
+        [Marshal]::WriteByte(
+            [IntPtr]::new($BaseVA.ToInt64() + $off), 0xAA)
+    }
+
+    # ==========================================================
+    #  Step 3 - Walk page tables for user buffer
+    # ==========================================================
+
+    $walk = Resolve-PageTableWalk -Handle $Handle `
+        -VA $userVA -ProcessID $currentPID
+
+    if ($walk.FailedLevel -and $walk.FailedLevel -ne 0) {
+        $KHNtApi::VirtualFree($BaseVA, [IntPtr]::Zero, $MEM_RELEASE) | Out-Null
+        throw "[Bind] FAILED - page table walk failed at level $($walk.FailedLevel)"
+    }
+
+    $pdeValue = [Int64]$walk.PDE
+
+    # ==========================================================
+    #  Step 4 - Derive PTE physical address from PDE
+    # ==========================================================
+    #
+    #  PDE & PFN_MASK -> physical base of the Page Table page
+    #  PT index       -> bits [20:12] of the user VA
+    #  PTE PA         -> PT_base + (pt_index * 8)
+    #
+
+    $ptPageBase = [Int64]($pdeValue -band $PFN_MASK)
+    $ptIndex    = [Int64](($userVA -shr 12) -band 0x1FF)
+    $ptePA      = [Int64]($ptPageBase + ($ptIndex * 8))
+
+    # ==========================================================
+    #  Step 5 - Map PTE into user space (physical -> user ptr)
+    # ==========================================================
+
+    $mapResult  = Map-PhysicalMemoryView -Handle $Handle `
+        -PhysicalAddress $ptePA -Size 8
+    $ptePointer = $mapResult.MappedUserAddress
+
+    if ($null -eq $ptePointer -or $ptePointer -eq [IntPtr]::Zero -or $ptePointer -eq 0) {
+        $KHNtApi::VirtualFree($BaseVA, [IntPtr]::Zero, $MEM_RELEASE) | Out-Null
+        throw "[Bind] FAILED - Map-PhysicalMemoryView returned NULL"
+    }
+
+    # ==========================================================
+    #  Step 6 - Read the REAL original PTE value
+    # ==========================================================
+    $originalPTE = [Int64][Marshal]::ReadInt64([IntPtr]$ptePointer)
+
+    # Sanity: the PTE we read should match what the page-table walk returned
+    $walkPTE = [Int64]$walk.PTE
+    if ($walkPTE -ne $originalPTE) {
+        Write-Warning "[Bind]   PTE walk mismatch! Walked PTE = 0x$($walkPTE.ToString('X16')), mapped PTE = 0x$($originalPTE.ToString('X16'))"
+    }
+
+    # ==========================================================
+    #  Step 7 - Write new PTE (target PFN + flags)
+    # ==========================================================
+    $newPTE = [Int64]($targetPFN -bor $PTE_FLAGS -bor $NX_BIT)
+
+    [Marshal]::WriteInt64([IntPtr]$ptePointer, [Int64]$newPTE)
+
+    # Read back to verify
+    $verifyPTE = [Int64][Marshal]::ReadInt64([IntPtr]$ptePointer)
+    if ($verifyPTE -ne $newPTE) {
+        Write-Warning "[Bind] PTE verify mismatch! Wrote 0x$($newPTE.ToString('X16')), read 0x$($verifyPTE.ToString('X16'))"
+    }
+
+    # ==========================================================
+    #  Step 8 - Unmap PTE view
+    # ==========================================================
+    Unmap-PhysicalMemoryView -Handle $Handle -MappedUserAddress $ptePointer | Out-Null
+
+    # ==========================================================
+    #  Step 9 - Flush TLB for user buffer VA (safety net)
+    # ==========================================================
+
+    try {
+        $flushAddr = Resolve-SymbolRva -FunctionName KeFlushSingleTb
+        $ntMod     = Get-KernelModuleInfo -Handle $Handle -ModuleName 'ntoskrnl.exe'
+        if ($flushAddr -and $flushAddr -ne 0) {
+            Invoke-KernelFunctionAtVa `
+                -Handle $Handle `
+                -FunctionVA ([Int64]$ntMod.ImageBase + $flushAddr) `
+                -Args @($userVA) | Out-Null
+        } else {
+            Write-Warning "[Bind]   KeFlushSingleTb not found - TLB not explicitly flushed"
+        }
+    } catch {
+        Write-Warning "[Bind]   TLB flush failed: $_"
+    }
+
+    # ==========================================================
+    #  Done - build result
+    # ==========================================================
+    $byteOffset = [Int64]($TargetVA -band 0xFFF)
+    $readPointer = [IntPtr]::new($BaseVA.ToInt64() + $byteOffset)
+    $bindObj = [PSCustomObject]@{
+        BaseVA             = $BaseVA
+        ByteOffset         = $byteOffset
+        Pointer            = $readPointer
+        PtePA              = $ptePA
+        OriginalPTE        = $originalPTE
+        TargetVA           = $TargetVA
+        TargetPA           = $targetPA
+        RegionSize         = $RegionSize
+        Handle             = $Handle
+        MappedSuccessfully = $true
+    }
+    return $bindObj
+}
+function UnMap-KernelAddress {
+<#
+.SYNOPSIS
+    Restores the original PTE and frees the user buffer.
+
+.PARAMETER BindResult
+    The object returned by Map-KernelAddress.
+#>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [PSCustomObject]$BindResult
+    )
+
+    $MEM_RELEASE = [Int32]0x8000
+
+    if (-not $BindResult.MappedSuccessfully) {
+        return
+    }
+
+    $Handle = $BindResult.Handle
+    $ptePA  = $BindResult.PtePA
+    $originalPTE = $BindResult.OriginalPTE
+    $BaseVA = $BindResult.BaseVA
+    $userVA = [Int64]$BaseVA
+
+    # ==========================================================
+    #  Step 1 - Re-map PTE physical address into user space
+    # ==========================================================
+    $mapResult  = Map-PhysicalMemoryView -Handle $Handle `
+        -PhysicalAddress $ptePA -Size 8
+    $ptePointer = $mapResult.MappedUserAddress
+
+    if ($null -eq $ptePointer -or $ptePointer -eq [IntPtr]::Zero -or $ptePointer -eq 0) {
+        Write-Warning "[Unbind] FAILED to re-map PTE - original mapping NOT restored!"
+        # Still try to free the buffer
+        $KHNtApi::VirtualFree($BaseVA, [IntPtr]::Zero, $MEM_RELEASE) | Out-Null
+        return
+    }
+
+    # ==========================================================
+    #  Step 2 - Write back original PTE
+    # ==========================================================
+    [Marshal]::WriteInt64([IntPtr]$ptePointer, [Int64]$originalPTE)
+
+    $verifyPTE = [Int64][Marshal]::ReadInt64([IntPtr]$ptePointer)
+    if ($verifyPTE -ne $originalPTE) {
+        Write-Warning "[Unbind]   PTE verify mismatch! Expected 0x$($originalPTE.ToString('X16')), got 0x$($verifyPTE.ToString('X16'))"
+    }
+
+    # ==========================================================
+    #  Step 3 - Unmap PTE view
+    # ==========================================================
+    Unmap-PhysicalMemoryView -Handle $Handle -MappedUserAddress $ptePointer | Out-Null
+
+    # ==========================================================
+    #  Step 4 - Flush TLB to apply restored mapping
+    # ==========================================================
+       try {
+        $flushAddr = Resolve-SymbolRva -FunctionName KeFlushSingleTb
+        $ntMod     = Get-KernelModuleInfo -Handle $Handle -ModuleName 'ntoskrnl.exe'
+        if ($flushAddr -and $flushAddr -ne 0) {
+            Invoke-KernelFunctionAtVa `
+                -Handle $Handle `
+                -FunctionVA ([Int64]$ntMod.ImageBase + $flushAddr) `
+                -Args @($userVA) | Out-Null
+        } else {
+            Write-Warning "[Unbind]   KeFlushSingleTb not found - TLB not explicitly flushed"
+        }
+    } catch {
+        Write-Warning "[Unbind]   TLB flush failed: $_"
+    }
+
+    # ==========================================================
+    #  Step 5 - Free user buffer
+    # ==========================================================
+    $KHNtApi::VirtualFree($BaseVA, [IntPtr]::Zero, $MEM_RELEASE) | Out-Null
 }
 #endregion
 #region Read & Write
@@ -3086,6 +3462,374 @@ function Read-KernelInt32([Int64]$VA) {
     }
 }
 #endregion
+#region Callback
+function Enum-Callback {
+    <#
+    .SYNOPSIS
+        Enumerates or erases kernel callbacks.
+    .DESCRIPTION
+        Enum-Callback -Type <type>                       -> list registered callbacks
+        Enum-Callback -Type <type> -Erase -Slot <id>     -> erase/disable a specific callback
+    .PARAMETER Type
+        Process, Thread, ImageLoad, Registry, ObProcess, ObThread
+    .PARAMETER Erase
+        Switch to enable removal mode.
+    .PARAMETER Slot
+        Slot index (array types) or entry index (list types) to erase.
+    .EXAMPLE
+        Enum-Callback -Type Process
+        Enum-Callback -Type Registry -Erase -Slot 1
+    #>
+    [CmdletBinding()]
+    param(
+
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [Parameter(Mandatory)]
+        [ValidateSet('Process','Thread','ImageLoad','Registry','ObProcess','ObThread')]
+        [string]$Type,
+
+        [switch]$Erase,
+
+        [int]$Slot = -1
+    )
+
+    if ($Erase -and $Slot -lt 0) {
+        Write-Error "Erase requires -Slot <index>."
+        return
+    }
+
+    # --- Get ntoskrnl base ---
+    $ntInfo = Get-KernelModuleInfo -Handle $Handle -ModuleName "ntoskrnl.exe"
+    $ntBase = $ntInfo.ImageBase
+
+    # --- Build module list for VA->module resolution ---
+    $moduleList = Get-KernelModuleList -Handle $Handle
+
+    # --- Determine which symbols/exports we need ---
+    $pdbSymbolMap = @{
+        'Process'   = 'PspCreateProcessNotifyRoutine'
+        'Thread'    = 'PspCreateThreadNotifyRoutine'
+        'ImageLoad' = 'PspLoadImageNotifyRoutine'
+        'Registry'  = 'CallbackListHead'
+    }
+
+    $isArrayType = $Type -in @('Process','Thread','ImageLoad')
+    $isListType  = $Type -eq 'Registry'
+    $isObType    = $Type -in @('ObProcess','ObThread')
+
+    # ======================================================================
+    # ARRAY TYPES: Process, Thread, ImageLoad
+    # ======================================================================
+    if ($isArrayType) {
+        $symName = $pdbSymbolMap[$Type]
+        $rva = Resolve-SymbolRva -FunctionName $symName
+        if ($null -eq $rva -or $rva -le 0) {
+            Write-Error "PDB symbol '$symName' not found."
+            return
+        }
+
+        $arrayVA = $ntBase + $rva
+
+        if (-not $Erase) {
+            # --- ENUMERATE ---
+            $arrayBytes = Read-KernelSafe -Handle $Handle -VA $arrayVA -Size 512
+            if ($null -eq $arrayBytes) {
+                Write-Error "Failed to read callback array at 0x$("{0:X}" -f $arrayVA)"
+                return
+            }
+
+            $results = @()
+            for ($i = 0; $i -lt 64; $i++) {
+                $rawPtr = Get-Int64FromBytes -Bytes $arrayBytes -Offset ($i * 8)
+                if ($rawPtr -eq 0) { continue }
+
+                $blockPtr = $rawPtr -band (-16)
+
+                $blockBytes = Read-KernelSafe -Handle $Handle -VA $blockPtr -Size 0x18
+                if ($null -eq $blockBytes) {
+                    $results += [PSCustomObject]@{
+                        Slot     = $i
+                        Function = "0x{0:X}" -f 0
+                        Module   = "read-failed"
+                        Context  = "0x{0:X}" -f 0
+                        BlockPtr = "0x{0:X}" -f $blockPtr
+                    }
+                    continue
+                }
+
+                $funcAddr = Get-Int64FromBytes -Bytes $blockBytes -Offset 0x08
+                $context  = Get-Int64FromBytes -Bytes $blockBytes -Offset 0x10
+                $modName  = Resolve-VaToModule -VA $funcAddr -Modules $moduleList
+
+                $results += [PSCustomObject]@{
+                    Slot     = $i
+                    Function = "0x{0:X}" -f $funcAddr
+                    Module   = $modName
+                    Context  = "0x{0:X}" -f $context
+                    BlockPtr = "0x{0:X}" -f $blockPtr
+                }
+            }
+
+            return $results
+        }
+        else {
+            # --- ERASE via exported kernel APIs (Invoke-KernelFunctionAtVa) ---
+            if ($Slot -lt 0 -or $Slot -ge 64) {
+                Write-Error "Slot must be 0-63."
+                return
+            }
+
+            # Read the slot to get the callback function address
+            $arrayBytes = Read-KernelSafe -Handle $Handle -VA $arrayVA -Size 512
+            if ($null -eq $arrayBytes) { Write-Error "Failed to read array."; return }
+
+            $rawPtr = Get-Int64FromBytes -Bytes $arrayBytes -Offset ($Slot * 8)
+            if ($rawPtr -eq 0) {
+                Write-Warning "Slot $Slot is already empty."
+                return
+            }
+
+            $blockPtr = $rawPtr -band (-16)
+            $blockBytes = Read-KernelSafe -Handle $Handle -VA $blockPtr -Size 0x18
+            if ($null -eq $blockBytes) { Write-Error "Failed to read callback block."; return }
+
+            $funcAddr = Get-Int64FromBytes -Bytes $blockBytes -Offset 0x08
+
+            # Resolve the removal API export
+            $removeApiMap = @{
+                'Process'   = @{ Api = 'PsSetCreateProcessNotifyRoutine';  Args = @($funcAddr, [Int64]1) }  # (func, Remove=TRUE)
+                'Thread'    = @{ Api = 'PsRemoveCreateThreadNotifyRoutine'; Args = @($funcAddr) }
+                'ImageLoad' = @{ Api = 'PsRemoveLoadImageNotifyRoutine';    Args = @($funcAddr) }
+            }
+
+            $apiInfo   = $removeApiMap[$Type]
+            $apiExport = Resolve-ExportAddress -DllName "ntoskrnl.exe" -FunctionName $apiInfo.Api
+            if ($null -eq $apiExport) {
+                Write-Error "Export $($apiInfo.Api) not found."
+                return
+            }
+
+            $apiVA = $ntBase + $apiExport.RVA
+            $modName = Resolve-VaToModule -VA $funcAddr -Modules $moduleList
+
+            Write-Host "[*] Calling $($apiInfo.Api) to remove slot $Slot ($modName @ 0x$("{0:X}" -f $funcAddr))..." -ForegroundColor Yellow
+            $callResult = Invoke-KernelFunctionAtVa -Handle $Handle -FunctionVA $apiVA -Args $apiInfo.Args
+
+            if ($callResult.ReturnValue -eq 0) {
+                Write-Host "[+] $Type callback slot $Slot removed via $($apiInfo.Api). NTSTATUS=0x$("{0:X}" -f $callResult.ReturnValue)" -ForegroundColor Green
+            } else {
+                Write-Warning "$($apiInfo.Api) returned NTSTATUS=0x$("{0:X}" -f $callResult.ReturnValue)"
+            }
+        }
+    }
+
+    # ======================================================================
+    # REGISTRY CALLBACKS (linked list)
+    # ======================================================================
+    elseif ($isListType) {
+        $symName = $pdbSymbolMap[$Type]
+        $rva = Resolve-SymbolRva -FunctionName $symName
+        if ($null -eq $rva -or $rva -le 0) {
+            Write-Error "PDB symbol '$symName' not found."
+            return
+        }
+
+        $listHeadVA = $ntBase + $rva
+
+        $headBytes = Read-KernelSafe -Handle $Handle -VA $listHeadVA -Size 16
+        if ($null -eq $headBytes) {
+            Write-Error "Failed to read CallbackListHead."
+            return
+        }
+
+        $flink = Get-Int64FromBytes -Bytes $headBytes -Offset 0
+
+        if (-not $Erase) {
+            # --- ENUMERATE ---
+            $results = @()
+            $current = $flink
+            $idx     = 0
+
+            while ($current -ne $listHeadVA -and $current -ne 0 -and $idx -lt 64) {
+                $entryBytes = Read-KernelSafe -Handle $Handle -VA $current -Size 0x30
+                if ($null -eq $entryBytes) { break }
+
+                $nextFlink = Get-Int64FromBytes -Bytes $entryBytes -Offset 0x00
+                $cookie    = Get-Int64FromBytes -Bytes $entryBytes -Offset 0x18
+                $funcAddr  = Get-Int64FromBytes -Bytes $entryBytes -Offset 0x28
+                $modName   = Resolve-VaToModule -VA $funcAddr -Modules $moduleList
+
+                $results += [PSCustomObject]@{
+                    Slot     = $idx
+                    Function = "0x{0:X}" -f $funcAddr
+                    Module   = $modName
+                    Cookie   = "0x{0:X}" -f $cookie
+                    EntryAddr = "0x{0:X}" -f $current
+                }
+
+                $current = $nextFlink
+                $idx++
+            }
+
+            return $results
+        }
+        else {
+            # --- ERASE via CmUnRegisterCallback(Cookie) ---
+            $current = $flink
+            $idx     = 0
+
+            while ($current -ne $listHeadVA -and $current -ne 0 -and $idx -lt 64) {
+                $entryBytes = Read-KernelSafe -Handle $Handle -VA $current -Size 0x30
+                if ($null -eq $entryBytes) { break }
+
+                if ($idx -eq $Slot) {
+                    $cookie   = Get-Int64FromBytes -Bytes $entryBytes -Offset 0x18
+                    $funcAddr = Get-Int64FromBytes -Bytes $entryBytes -Offset 0x28
+                    $modName  = Resolve-VaToModule -VA $funcAddr -Modules $moduleList
+
+                    # Resolve CmUnRegisterCallback export
+                    $apiExport = Resolve-ExportAddress -DllName "ntoskrnl.exe" -FunctionName "CmUnRegisterCallback"
+                    if ($null -eq $apiExport) {
+                        Write-Error "Export CmUnRegisterCallback not found."
+                        return
+                    }
+
+                    $apiVA = $ntBase + $apiExport.RVA
+
+                    Write-Host "[*] Calling CmUnRegisterCallback(Cookie=0x$("{0:X}" -f $cookie)) for entry $Slot ($modName)..." -ForegroundColor Yellow
+                    $callResult = Invoke-KernelFunctionAtVa -Handle $Handle -FunctionVA $apiVA -Args @($cookie)
+
+                    if ($callResult.ReturnValue -eq 0) {
+                        Write-Host "[+] Registry callback entry $Slot removed via CmUnRegisterCallback. NTSTATUS=0x$("{0:X}" -f $callResult.ReturnValue)" -ForegroundColor Green
+                    } else {
+                        Write-Warning "CmUnRegisterCallback returned NTSTATUS=0x$("{0:X}" -f $callResult.ReturnValue)"
+                    }
+                    return
+                }
+
+                $current = Get-Int64FromBytes -Bytes $entryBytes -Offset 0x00
+                $idx++
+            }
+
+            Write-Warning "Slot $Slot not found (only $idx entries in list)."
+        }
+    }
+
+    # ======================================================================
+    # OBJECT CALLBACKS: ObProcess / ObThread
+    # ======================================================================
+    elseif ($isObType) {
+        $exportName = if ($Type -eq 'ObProcess') { 'PsProcessType' } else { 'PsThreadType' }
+
+        # Resolve-ExportAddress: -DllName, -FunctionName -> .RVA
+        $exportResult = Resolve-ExportAddress -DllName "ntoskrnl.exe" -FunctionName $exportName
+        if ($null -eq $exportResult) {
+            Write-Error "Export $exportName not found."
+            return
+        }
+
+        $ptrVA = $ntBase + $exportResult.RVA
+
+        # Double deref: POBJECT_TYPE*
+        $objTypeVA = Read-KernelInt64Safe -Handle $Handle -VA $ptrVA
+        if ($objTypeVA -eq 0) {
+            Write-Error "Failed to deref $exportName."
+            return
+        }
+
+        # Probe for CallbackList offset
+        $cbListVA = 0
+        $cbListOffset = 0
+        foreach ($off in @(0xC8, 0xC0, 0xD0, 0xD8)) {
+            $probeVA = $objTypeVA + $off
+            $probeBytes = Read-KernelSafe -Handle $Handle -VA $probeVA -Size 16
+            if ($null -eq $probeBytes) { continue }
+
+            $f = Get-Int64FromBytes -Bytes $probeBytes -Offset 0
+            $b = Get-Int64FromBytes -Bytes $probeBytes -Offset 8
+
+            if ($f -eq $probeVA) {
+                # Empty self-ref list
+                $cbListVA = $probeVA
+                $cbListOffset = $off
+                break
+            }
+            if (($f -gt [Int64]0xFFFF000000000000) -and ($b -gt [Int64]0xFFFF000000000000)) {
+                $cbListVA = $probeVA
+                $cbListOffset = $off
+                break
+            }
+        }
+
+        if ($cbListVA -eq 0) {
+            Write-Error "Could not find CallbackList offset for $exportName."
+            return
+        }
+
+        $headBytes = Read-KernelSafe -Handle $Handle -VA $cbListVA -Size 16
+        $flink = Get-Int64FromBytes -Bytes $headBytes -Offset 0
+
+        if (-not $Erase) {
+            # --- ENUMERATE ---
+            $results = @()
+            $current = $flink
+            $idx     = 0
+
+            while ($current -ne $cbListVA -and $current -ne 0 -and $idx -lt 64) {
+                $entryBytes = Read-KernelSafe -Handle $Handle -VA $current -Size 0x38
+                if ($null -eq $entryBytes) { break }
+
+                $nextFlink = Get-Int64FromBytes -Bytes $entryBytes -Offset 0x00
+                $enabled   = [BitConverter]::ToInt32($entryBytes, 0x14)
+                $preOp     = Get-Int64FromBytes -Bytes $entryBytes -Offset 0x28
+                $postOp    = Get-Int64FromBytes -Bytes $entryBytes -Offset 0x30
+
+                $preMod  = if ($preOp -ne 0) { Resolve-VaToModule -VA $preOp -Modules $moduleList } else { "-" }
+                $postMod = if ($postOp -ne 0) { Resolve-VaToModule -VA $postOp -Modules $moduleList } else { "-" }
+
+                $results += [PSCustomObject]@{
+                    Slot      = $idx
+                    PreOp     = "0x{0:X}" -f $preOp
+                    PreModule = $preMod
+                    PostOp    = "0x{0:X}" -f $postOp
+                    PostModule = $postMod
+                    Enabled   = $enabled
+                    EntryAddr = "0x{0:X}" -f $current
+                }
+
+                $current = $nextFlink
+                $idx++
+            }
+
+            return $results
+        }
+        else {
+            # --- ERASE: set Enabled field to 0 (safe disable without unlink) ---
+            $current = $flink
+            $idx     = 0
+
+            while ($current -ne $cbListVA -and $current -ne 0 -and $idx -lt 64) {
+                $entryBytes = Read-KernelSafe -Handle $Handle -VA $current -Size 0x38
+                if ($null -eq $entryBytes) { break }
+
+                if ($idx -eq $Slot) {
+                    # OB_CALLBACK_ENTRY +0x14 = Enabled (ULONG, 4 bytes)
+                    $enabledVA = $current + 0x14
+                    $zeroBytes = [byte[]]::new(4)
+                    Write-KernelVaMemory -Handle $Handle -TargetVA $enabledVA -Bytes $zeroBytes
+                    Write-Host "[+] $Type callback entry $Slot disabled (Enabled=0)." -ForegroundColor Green
+                    return
+                }
+
+                $current = Get-Int64FromBytes -Bytes $entryBytes -Offset 0x00
+                $idx++
+            }
+
+            Write-Warning "Slot $Slot not found (only $idx entries in list)."
+        }
+    }
+}
+#endregion Callback Enumeration
 #region Firmware
 if (-not ([System.Management.Automation.PSTypeName]'Fw').Type) {
 Add-Type -TypeDefinition @'
@@ -4162,10 +4906,20 @@ Assert-KernelHandle -Handle $hFile
 Write-Host
 
 try {
-  # Job here
-  
-  # Format-FirmwareTables -Handle $hFile
-  # Or Other things you like
+    
+    # Job here  
+
+    # Read Firmware tables
+    # Format-FirmwareTables -Handle $hFile
+    
+    # Enum Callbacks
+    # Enum-Callback -Handle $hFile -Type Process
+
+    # Bind Kernel Address to user
+    [Int64]$TargetVA = (Get-NtBuildNumber).VA
+    $BindRet = Map-KernelAddress -Handle $hFile -TargetVA $TargetVA
+    [Marshal]::ReadInt16($BindRet.Pointer)
+    UnMap-KernelAddress -BindResult $BindRet
 }
 finally {
   Release-IntPtr $hFile -Method NtHandle
