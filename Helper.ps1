@@ -4163,7 +4163,9 @@ Write-Host
 
 try {
   # Job here
-  Format-FirmwareTables -Handle $hFile
+  
+  # Format-FirmwareTables -Handle $hFile
+  # Or Other things you like
 }
 finally {
   Release-IntPtr $hFile -Method NtHandle
