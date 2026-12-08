@@ -77,7 +77,8 @@ All IOCTLs: `FILE_DEVICE_UNKNOWN` · `METHOD_BUFFERED` · `FILE_ANY_ACCESS`
 
 ## PowerShell-Only
 
-These functions don't use a dedicated IOCTL — they compose existing primitives (`Get-ProcessEprocess` + `Read-KernelVaToUserAlloc` + `Write-KernelVaMemory`) to read and write the `PS_PROTECTION` byte in `EPROCESS`.
+These functions don't use a dedicated IOCTL — they compose existing primitives (Get-ProcessEprocess, Read-KernelVaToUserAlloc, Write-KernelVaMemory, Get-KernelModuleInfo, Resolve-SymbolRva, Resolve-ExportAddress, and Invoke-KernelFunctionAtVa).
+They cover PS_PROTECTION patching, manual driver mapping, kernel callback enumeration/removal, and VA-to-user PTE binding (Convert-VirtualToPhysicalAddress, Resolve-PageTableWalk, Map-PhysicalMemoryView).
 
 | Function | Description |
 |:--|:--|
