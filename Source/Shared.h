@@ -35,6 +35,8 @@
 #define IOCTL_CPUID                CTL_CODE(FILE_DEVICE_UNKNOWN, 0x817, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_ALLOC_POOL           CTL_CODE(FILE_DEVICE_UNKNOWN, 0x818, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_FREE_POOL            CTL_CODE(FILE_DEVICE_UNKNOWN, 0x819, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_BIND_USER_PTE        CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81A, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_UNBIND_USER_PTE      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81B, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define MAX_KERNEL_CALL_ARGS 12
 
@@ -44,6 +46,19 @@
 //   0 = MmNonCached
 //   1 = MmCached
 //   2 = MmWriteCombined
+
+typedef struct _BIND_USER_PTE_REQUEST {
+    unsigned long  ProcessId;             // Input: Caller PID (owns UserVA)
+    unsigned long  TargetPid;             // Input: PID that owns KernelVA (4 = System, 0 = kernel VA)
+    unsigned long long UserVA;            // Input: Page-aligned user VA to remap
+    unsigned long long KernelVA;          // Input: Kernel/target VA whose phys page we want
+    unsigned long long UserPtePA;         // Output (Bind) / Input (Unbind): PA of the user's PTE
+    unsigned long long OriginalPte;       // Output (Bind) / Input (Unbind): PTE before modification
+    unsigned long long TargetPA;          // Output: Resolved PA of KernelVA
+    unsigned long long WrittenPte;        // Output (Bind) / Input (Unbind as ExpectedCurrent)
+    long           InternalStatus;        // Output: Granular NTSTATUS for which step failed
+    unsigned long  Reserved;              // Alignment pad
+} BIND_USER_PTE_REQUEST, * PBIND_USER_PTE_REQUEST;
 
 typedef struct _WRITE_PROC_MEM_REQUEST {
     unsigned long ProcessId;              // Input: Target PID

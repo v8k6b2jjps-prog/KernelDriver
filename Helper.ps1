@@ -18,12 +18,14 @@ catch {
         @('RtlQueryModuleInformation',  'ntdll.dll',    [int32], @([UInt32].MakeByRefType(), [UInt32], [IntPtr])),
         @('NtClose',                    'ntdll.dll',    [int32], @([IntPtr])),
         @('CloseHandle',                'kernel32.dll', [bool],  @([IntPtr])),
-        @('SymInitialize',              'dbghelp.dll', [bool],   @([IntPtr], [string], [bool])),
-        @('SymCleanup',                 'dbghelp.dll', [bool],   @([IntPtr])),
+        @('SymInitialize',              'dbghelp.dll',  [bool],  @([IntPtr], [string], [bool])),
+        @('SymCleanup',                 'dbghelp.dll',  [bool],  @([IntPtr])),
         @('SymLoadModuleEx',            'dbghelp.dll', [UInt64], @([IntPtr], [IntPtr], [string], [string], [UInt64], [UInt32], [IntPtr], [UInt32])),
         @('SymFromName',                'dbghelp.dll', [bool],   @([IntPtr], [string], [IntPtr])),
         @('VirtualAlloc',               'kernel32.dll', [IntPtr], @([IntPtr], [IntPtr], [UInt32], [UInt32])),
-        @('VirtualFree',                'kernel32.dll', [bool],   @([IntPtr], [IntPtr], [UInt32]))
+        @('VirtualFree',                'kernel32.dll', [bool],   @([IntPtr], [IntPtr], [UInt32])),
+        @('NtAllocateVirtualMemory',    'ntdll.dll',    [Int32], @([IntPtr],[IntPtr].MakeByRefType(),[IntPtr],[IntPtr].MakeByRefType(),[Int32],[Int32])),
+        @('NtFreeVirtualMemory',        'ntdll.dll',    [Int32], @([IntPtr],[IntPtr].MakeByRefType(),[IntPtr].MakeByRefType(),[Int32]))
     ) | % {
         $Module.DefinePInvokeMethod(($_[0]), ($_[1]), 22, 1, [Type]($_[2]), [Type[]]($_[3]), 1, 3).SetImplementationFlags(128)
     }
@@ -1997,30 +1999,95 @@ function Free-KernelPoolAlloc {
 }
 #endregion
 #region Bind
+function Invoke-UserPteBinding {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [Parameter(Mandatory)][Int32]$ProcessId,
+        [Parameter(Mandatory)][Int64]$UserVA,
+        [Int64]$KernelVA = 0,
+        [Int32]$TargetPid = 4,
+        [Int64]$UserPtePA = 0,
+        [Int64]$OriginalPte = 0,
+        [Int64]$WrittenPte = 0,
+        [switch]$Restore
+    )
+
+    Assert-KernelHandle $Handle
+
+    $ioctrl = if ($Restore) { 0x22206C } else { 0x222068 }
+    $structSize = 64
+
+    $inOutPtr = Set-IntPtr -Size $structSize -TypeSize (
+        [Int32], [Int32], [Int64], [Int64],
+        [Int64], [Int64], [Int64], [Int64],
+        [Int32], [Int32]
+    ) -Values (
+        $ProcessId, $TargetPid, $UserVA, $KernelVA,
+        $UserPtePA, $OriginalPte, [Int64]0, $WrittenPte,
+        [Int32]0, [Int32]0
+    )
+
+    try {
+        $status = Invoke-DriveCall -Mode 1 -FileHandle $Handle `
+            -IoCtrlCode $ioctrl -InOutPtr $inOutPtr `
+            -InputSize $structSize -OutputSize $structSize
+
+        [PSCustomObject]@{
+            ProcessId      = $ProcessId
+            UserVA         = $UserVA
+            UserPtePA      = [Int64][Marshal]::ReadInt64($inOutPtr, 24)
+            OriginalPte    = [Int64][Marshal]::ReadInt64($inOutPtr, 32)
+            TargetPA       = [Int64][Marshal]::ReadInt64($inOutPtr, 40)
+            WrittenPte     = [Int64][Marshal]::ReadInt64($inOutPtr, 48)
+            InternalStatus = [Int32][Marshal]::ReadInt32($inOutPtr, 56)
+            Restore        = [bool]$Restore
+            Status         = $status
+        }
+    }
+    finally {
+        Release-IntPtr $inOutPtr -Method Auto
+    }
+}
 function Map-KernelAddress {
 <#
 .SYNOPSIS
-    Remaps a kernel virtual address into user-mode memory via PTE manipulation.
+    Remaps a virtual address into user-mode memory via PTE manipulation.
 
 .DESCRIPTION
-    Uses KernelHelper driver IOCTLs to:
-1. Resolve target kernel VA to physical address
-2. Allocate a user-mode buffer and walk its page tables
-3. Derive the PTE's physical address from the PDE
-4. Map the PTE into user space via Map-PhysicalMemoryView
-5. Overwrite the PTE to point at the kernel page's PFN
-6. Flush the TLB entry via KeFlushSingleTb
+    Two code paths controlled by -Kernel:
 
-    Returns a cleanup package for UnMap-KernelAddress.
+    -Kernel (driver-side):
+        Single IOCTL (Invoke-UserPteBinding) that resolves VA->PA,
+        walks the user PTE, performs a CAS swap, and issues an IPI flush
+        - all inside the driver.
+
+    Default (user-side):
+        Manual multi-step approach:
+        1. Resolve target VA -> physical address
+        2. Allocate user buffer and walk its page tables
+        3. Derive PTE physical address from the PDE
+        4. Map PTE into user space via Map-PhysicalMemoryView
+        5. Overwrite PTE to point at the target page's PFN
+        6. Flush TLB via KeFlushSingleTb
+
+    Both paths return a cleanup object for UnMap-KernelAddress.
 
 .PARAMETER Handle
     Open handle to the KernelHelper driver.
 
 .PARAMETER TargetVA
-    Kernel virtual address to map into user space.
+    Virtual address to map into user space.
+
+.PARAMETER TargetPid
+    PID that owns TargetVA.
+    4 (default) = System process, 0 = kernel VA, any other = that process.
 
 .PARAMETER RegionSize
     Size of user buffer to allocate (default 0x1000 = one page).
+
+.PARAMETER Kernel
+    Use the single-IOCTL driver path instead of manual PTE manipulation.
 #>
     [CmdletBinding()]
     param(
@@ -2030,62 +2097,122 @@ function Map-KernelAddress {
         [Parameter(Mandatory)]
         [Int64]$TargetVA,
 
-        [Int64]$RegionSize = 0x1000
+        [Int32]$TargetPid = 4,
+
+        [Int64]$RegionSize = 0x1000,
+
+        [switch]$Kernel
     )
 
-    # -- Constants ---------------------------------------------
-    $PFN_MASK  = [Int64]0x0000FFFFFFFFF000
-    $NX_BIT    = [Int64]0x8000000000000000
-    $PTE_FLAGS = [Int64]0x07          # Present | RW | User
-
-    $MEM_COMMIT  = [Int32]0x1000
-    $MEM_RESERVE = [Int32]0x2000
-    $MEM_RELEASE = [Int32]0x8000
+    # -- Constants -------------------------------------------------
+    $MEM_COMMIT     = [Int32]0x1000
+    $MEM_RESERVE    = [Int32]0x2000
+    $MEM_RELEASE    = [Int32]0x8000
     $PAGE_READWRITE = [Int32]0x04
-    $currentPID = [Int32](Get-Process -Id $PID).Id
+    $currentProcess = [IntPtr]::new(-1)
+    $currentPID     = [Int32](Get-Process -Id $PID).Id
 
-    # ==========================================================
-    #  Step 1 - Resolve target kernel VA -> physical address
-    # ==========================================================
+    # ==============================================================
+    #  Step 1 - Allocate user buffer + touch every page
+    # ==============================================================
 
-    $targetResult = Convert-VirtualToPhysicalAddress `
-        -Handle $Handle -VirtualAddress $TargetVA `
-        -ProcessId 4 -LockPage $false
+    if ($Kernel) {
+        # NtAllocateVirtualMemory path
+        [IntPtr]$BaseVA    = [IntPtr]::Zero
+        [IntPtr]$allocSize = [IntPtr]::new($RegionSize)
 
-    $targetPA = [Int64]$targetResult.PhysicalAddress
-    if ($targetPA -eq 0) {
-        throw "[Bind] FAILED - cannot resolve PA for target VA 0x$($TargetVA.ToString('X16'))"
+        $allocStatus = $KHNtApi::NtAllocateVirtualMemory(
+            $currentProcess, [ref]$BaseVA, [IntPtr]::Zero,
+            [ref]$allocSize,
+            ($MEM_COMMIT -bor $MEM_RESERVE), $PAGE_READWRITE
+        )
+
+        if ($allocStatus -ne 0 -or $BaseVA -eq [IntPtr]::Zero) {
+            throw ("[Bind] NtAllocateVirtualMemory failed: 0x{0:X8}" -f $allocStatus)
+        }
     }
+    else {
+        # VirtualAlloc path
+        $BaseVA = $KHNtApi::VirtualAlloc(
+            [IntPtr]::Zero,
+            [IntPtr]::new($RegionSize),
+            ($MEM_COMMIT -bor $MEM_RESERVE),
+            $PAGE_READWRITE
+        )
 
-    $targetPFN = [Int64]($targetPA -band $PFN_MASK)
-
-    # ==========================================================
-    #  Step 2 - Allocate user buffer + touch every page
-    # ==========================================================
-
-    $BaseVA = $KHNtApi::VirtualAlloc(
-        [IntPtr]::Zero,
-        [IntPtr]::new($RegionSize),
-        ($MEM_COMMIT -bor $MEM_RESERVE),
-        $PAGE_READWRITE
-    )
-
-    if ($BaseVA -eq [IntPtr]::Zero) {
-        throw "[Bind] FAILED - VirtualAlloc returned NULL"
+        if ($BaseVA -eq [IntPtr]::Zero) {
+            throw "[Bind] FAILED - VirtualAlloc returned NULL"
+        }
     }
 
     $userVA = [Int64]$BaseVA
 
     # Touch every page to force PTE materialization
     for ($off = 0; $off -lt [int]$RegionSize; $off += 0x1000) {
-        [Marshal]::WriteByte(
-            [IntPtr]::new($BaseVA.ToInt64() + $off), 0xAA)
+        [Marshal]::WriteByte([IntPtr]::new($BaseVA.ToInt64() + $off), 0xAA)
     }
 
-    # ==========================================================
-    #  Step 3 - Walk page tables for user buffer
-    # ==========================================================
+    # ==============================================================
+    #  Step 2 - Bind: kernel-side IOCTL  -or-  manual PTE swap
+    # ==============================================================
 
+    if ($Kernel) {
+        # ----- Single IOCTL: VA->PA + walk PTE + CAS swap + IPI -----
+        $bindRes = Invoke-UserPteBinding `
+            -Handle $Handle `
+            -ProcessId $currentPID `
+            -UserVA $userVA `
+            -KernelVA $TargetVA `
+            -TargetPid $TargetPid
+
+        if (-not $bindRes.Status.Success) {
+            # Free on failure
+            [IntPtr]$errBase = $BaseVA
+            [IntPtr]$errSize = [IntPtr]::Zero
+            $null = $KHNtApi::NtFreeVirtualMemory(
+                $currentProcess, [ref]$errBase, [ref]$errSize, $MEM_RELEASE)
+            throw "[Bind] IOCTL_BIND_USER_PTE failed: NTSTATUS 0x$($bindRes.InternalStatus.ToString('X8'))"
+        }
+
+        $byteOffset  = [Int64]($TargetVA -band 0xFFF)
+        $readPointer = [IntPtr]::new($BaseVA.ToInt64() + $byteOffset)
+
+        return [PSCustomObject]@{
+            BaseVA             = $BaseVA
+            ByteOffset         = $byteOffset
+            Pointer            = $readPointer
+            PtePA              = $bindRes.UserPtePA
+            OriginalPTE        = $bindRes.OriginalPte
+            WrittenPTE         = $bindRes.WrittenPte
+            TargetVA           = $TargetVA
+            TargetPA           = $bindRes.TargetPA
+            RegionSize         = $RegionSize
+            Handle             = $Handle
+            BindMethod         = 'Kernel'
+            MappedSuccessfully = $true
+        }
+    }
+
+    # ----- Manual user-side PTE manipulation -----------------------
+
+    $PFN_MASK  = [Int64]0x0000FFFFFFFFF000
+    $NX_BIT    = [Int64]0x8000000000000000
+    $PTE_FLAGS = [Int64]0x07          # Present | RW | User
+
+    # 2a - Resolve target kernel VA -> physical address
+    $targetResult = Convert-VirtualToPhysicalAddress `
+        -Handle $Handle -VirtualAddress $TargetVA `
+        -ProcessId $TargetPid -LockPage $false
+
+    $targetPA = [Int64]$targetResult.PhysicalAddress
+    if ($targetPA -eq 0) {
+        $KHNtApi::VirtualFree($BaseVA, [IntPtr]::Zero, $MEM_RELEASE) | Out-Null
+        throw "[Bind] FAILED - cannot resolve PA for target VA 0x$($TargetVA.ToString('X16'))"
+    }
+
+    $targetPFN = [Int64]($targetPA -band $PFN_MASK)
+
+    # 2b - Walk page tables for user buffer
     $walk = Resolve-PageTableWalk -Handle $Handle `
         -VA $userVA -ProcessID $currentPID
 
@@ -2096,23 +2223,15 @@ function Map-KernelAddress {
 
     $pdeValue = [Int64]$walk.PDE
 
-    # ==========================================================
-    #  Step 4 - Derive PTE physical address from PDE
-    # ==========================================================
-    #
-    #  PDE & PFN_MASK -> physical base of the Page Table page
-    #  PT index       -> bits [20:12] of the user VA
-    #  PTE PA         -> PT_base + (pt_index * 8)
-    #
-
+    # 2c - Derive PTE physical address from PDE
+    #   PDE & PFN_MASK  -> physical base of the Page Table page
+    #   PT index        -> bits [20:12] of the user VA
+    #   PTE PA          -> PT_base + (pt_index * 8)
     $ptPageBase = [Int64]($pdeValue -band $PFN_MASK)
     $ptIndex    = [Int64](($userVA -shr 12) -band 0x1FF)
     $ptePA      = [Int64]($ptPageBase + ($ptIndex * 8))
 
-    # ==========================================================
-    #  Step 5 - Map PTE into user space (physical -> user ptr)
-    # ==========================================================
-
+    # 2d - Map PTE into user space (physical -> user ptr)
     $mapResult  = Map-PhysicalMemoryView -Handle $Handle `
         -PhysicalAddress $ptePA -Size 8
     $ptePointer = $mapResult.MappedUserAddress
@@ -2122,39 +2241,27 @@ function Map-KernelAddress {
         throw "[Bind] FAILED - Map-PhysicalMemoryView returned NULL"
     }
 
-    # ==========================================================
-    #  Step 6 - Read the REAL original PTE value
-    # ==========================================================
+    # 2e - Read the original PTE value
     $originalPTE = [Int64][Marshal]::ReadInt64([IntPtr]$ptePointer)
 
-    # Sanity: the PTE we read should match what the page-table walk returned
     $walkPTE = [Int64]$walk.PTE
     if ($walkPTE -ne $originalPTE) {
         Write-Warning "[Bind]   PTE walk mismatch! Walked PTE = 0x$($walkPTE.ToString('X16')), mapped PTE = 0x$($originalPTE.ToString('X16'))"
     }
 
-    # ==========================================================
-    #  Step 7 - Write new PTE (target PFN + flags)
-    # ==========================================================
+    # 2f - Write new PTE (target PFN + flags)
     $newPTE = [Int64]($targetPFN -bor $PTE_FLAGS -bor $NX_BIT)
-
     [Marshal]::WriteInt64([IntPtr]$ptePointer, [Int64]$newPTE)
 
-    # Read back to verify
     $verifyPTE = [Int64][Marshal]::ReadInt64([IntPtr]$ptePointer)
     if ($verifyPTE -ne $newPTE) {
         Write-Warning "[Bind] PTE verify mismatch! Wrote 0x$($newPTE.ToString('X16')), read 0x$($verifyPTE.ToString('X16'))"
     }
 
-    # ==========================================================
-    #  Step 8 - Unmap PTE view
-    # ==========================================================
+    # 2g - Unmap PTE view
     Unmap-PhysicalMemoryView -Handle $Handle -MappedUserAddress $ptePointer | Out-Null
 
-    # ==========================================================
-    #  Step 9 - Flush TLB for user buffer VA (safety net)
-    # ==========================================================
-
+    # 2h - Flush TLB for user buffer VA
     try {
         $flushAddr = Resolve-SymbolRva -FunctionName KeFlushSingleTb
         $ntMod     = Get-KernelModuleInfo -Handle $Handle -ModuleName 'ntoskrnl.exe'
@@ -2170,29 +2277,37 @@ function Map-KernelAddress {
         Write-Warning "[Bind]   TLB flush failed: $_"
     }
 
-    # ==========================================================
+    # ==============================================================
     #  Done - build result
-    # ==========================================================
-    $byteOffset = [Int64]($TargetVA -band 0xFFF)
+    # ==============================================================
+    $byteOffset  = [Int64]($TargetVA -band 0xFFF)
     $readPointer = [IntPtr]::new($BaseVA.ToInt64() + $byteOffset)
-    $bindObj = [PSCustomObject]@{
+
+    return [PSCustomObject]@{
         BaseVA             = $BaseVA
         ByteOffset         = $byteOffset
         Pointer            = $readPointer
         PtePA              = $ptePA
         OriginalPTE        = $originalPTE
+        WrittenPTE         = $newPTE
         TargetVA           = $TargetVA
         TargetPA           = $targetPA
         RegionSize         = $RegionSize
         Handle             = $Handle
+        BindMethod         = 'User'
         MappedSuccessfully = $true
     }
-    return $bindObj
 }
+
 function UnMap-KernelAddress {
 <#
 .SYNOPSIS
     Restores the original PTE and frees the user buffer.
+
+.DESCRIPTION
+    Dispatches automatically based on BindResult.BindMethod:
+      'Kernel' - single IOCTL restore (Invoke-UserPteBinding -Restore)
+      'User'   - manual PTE re-map, write-back, TLB flush
 
 .PARAMETER BindResult
     The object returned by Map-KernelAddress.
@@ -2203,69 +2318,92 @@ function UnMap-KernelAddress {
         [PSCustomObject]$BindResult
     )
 
-    $MEM_RELEASE = [Int32]0x8000
+    $MEM_RELEASE    = [Int32]0x8000
+    $currentProcess = [IntPtr]::new(-1)
 
-    if (-not $BindResult.MappedSuccessfully) {
-        return
-    }
+    if (-not $BindResult.MappedSuccessfully) { return }
 
     $Handle = $BindResult.Handle
-    $ptePA  = $BindResult.PtePA
-    $originalPTE = $BindResult.OriginalPTE
     $BaseVA = $BindResult.BaseVA
     $userVA = [Int64]$BaseVA
 
-    # ==========================================================
-    #  Step 1 - Re-map PTE physical address into user space
-    # ==========================================================
-    $mapResult  = Map-PhysicalMemoryView -Handle $Handle `
-        -PhysicalAddress $ptePA -Size 8
-    $ptePointer = $mapResult.MappedUserAddress
+    # ==============================================================
+    #  Restore PTE - kernel-side  -or-  manual
+    # ==============================================================
 
-    if ($null -eq $ptePointer -or $ptePointer -eq [IntPtr]::Zero -or $ptePointer -eq 0) {
-        Write-Warning "[Unbind] FAILED to re-map PTE - original mapping NOT restored!"
-        # Still try to free the buffer
-        $KHNtApi::VirtualFree($BaseVA, [IntPtr]::Zero, $MEM_RELEASE) | Out-Null
-        return
-    }
+    if ($BindResult.BindMethod -eq 'Kernel') {
+        # ----- Single IOCTL: CAS restore + IPI flush ---------------
+        $currentPID = [Int32]([System.Diagnostics.Process]::GetCurrentProcess().Id)
 
-    # ==========================================================
-    #  Step 2 - Write back original PTE
-    # ==========================================================
-    [Marshal]::WriteInt64([IntPtr]$ptePointer, [Int64]$originalPTE)
+        $unbindRes = Invoke-UserPteBinding `
+            -Handle $Handle `
+            -ProcessId $currentPID `
+            -UserVA $userVA `
+            -UserPtePA $BindResult.PtePA `
+            -OriginalPte $BindResult.OriginalPTE `
+            -WrittenPte $BindResult.WrittenPTE `
+            -Restore
 
-    $verifyPTE = [Int64][Marshal]::ReadInt64([IntPtr]$ptePointer)
-    if ($verifyPTE -ne $originalPTE) {
-        Write-Warning "[Unbind]   PTE verify mismatch! Expected 0x$($originalPTE.ToString('X16')), got 0x$($verifyPTE.ToString('X16'))"
-    }
-
-    # ==========================================================
-    #  Step 3 - Unmap PTE view
-    # ==========================================================
-    Unmap-PhysicalMemoryView -Handle $Handle -MappedUserAddress $ptePointer | Out-Null
-
-    # ==========================================================
-    #  Step 4 - Flush TLB to apply restored mapping
-    # ==========================================================
-       try {
-        $flushAddr = Resolve-SymbolRva -FunctionName KeFlushSingleTb
-        $ntMod     = Get-KernelModuleInfo -Handle $Handle -ModuleName 'ntoskrnl.exe'
-        if ($flushAddr -and $flushAddr -ne 0) {
-            Invoke-KernelFunctionAtVa `
-                -Handle $Handle `
-                -FunctionVA ([Int64]$ntMod.ImageBase + $flushAddr) `
-                -Args @($userVA) | Out-Null
-        } else {
-            Write-Warning "[Unbind]   KeFlushSingleTb not found - TLB not explicitly flushed"
+        if (-not $unbindRes.Status.Success) {
+            Write-Warning "[Unbind] IOCTL_UNBIND_USER_PTE failed: 0x$($unbindRes.InternalStatus.ToString('X8'))"
         }
-    } catch {
-        Write-Warning "[Unbind]   TLB flush failed: $_"
-    }
 
-    # ==========================================================
-    #  Step 5 - Free user buffer
-    # ==========================================================
-    $KHNtApi::VirtualFree($BaseVA, [IntPtr]::Zero, $MEM_RELEASE) | Out-Null
+        # Free user buffer
+        [IntPtr]$freeBase = $BaseVA
+        [IntPtr]$freeSize = [IntPtr]::Zero
+        $freeStatus = $KHNtApi::NtFreeVirtualMemory(
+            $currentProcess, [ref]$freeBase, [ref]$freeSize, $MEM_RELEASE)
+
+        if ($freeStatus -ne 0) {
+            Write-Warning ("[Unbind] NtFreeVirtualMemory failed: 0x{0:X8}" -f $freeStatus)
+        }
+    }
+    else {
+        # ----- Manual: re-map PTE, write back, flush, free ---------
+        $ptePA       = $BindResult.PtePA
+        $originalPTE = $BindResult.OriginalPTE
+
+        # Re-map PTE physical address into user space
+        $mapResult  = Map-PhysicalMemoryView -Handle $Handle `
+            -PhysicalAddress $ptePA -Size 8
+        $ptePointer = $mapResult.MappedUserAddress
+
+        if ($null -eq $ptePointer -or $ptePointer -eq [IntPtr]::Zero -or $ptePointer -eq 0) {
+            Write-Warning "[Unbind] FAILED to re-map PTE - original mapping NOT restored!"
+            $KHNtApi::VirtualFree($BaseVA, [IntPtr]::Zero, $MEM_RELEASE) | Out-Null
+            return
+        }
+
+        # Write back original PTE
+        [Marshal]::WriteInt64([IntPtr]$ptePointer, [Int64]$originalPTE)
+
+        $verifyPTE = [Int64][Marshal]::ReadInt64([IntPtr]$ptePointer)
+        if ($verifyPTE -ne $originalPTE) {
+            Write-Warning "[Unbind]   PTE verify mismatch! Expected 0x$($originalPTE.ToString('X16')), got 0x$($verifyPTE.ToString('X16'))"
+        }
+
+        # Unmap PTE view
+        Unmap-PhysicalMemoryView -Handle $Handle -MappedUserAddress $ptePointer | Out-Null
+
+        # Flush TLB
+        try {
+            $flushAddr = Resolve-SymbolRva -FunctionName KeFlushSingleTb
+            $ntMod     = Get-KernelModuleInfo -Handle $Handle -ModuleName 'ntoskrnl.exe'
+            if ($flushAddr -and $flushAddr -ne 0) {
+                Invoke-KernelFunctionAtVa `
+                    -Handle $Handle `
+                    -FunctionVA ([Int64]$ntMod.ImageBase + $flushAddr) `
+                    -Args @($userVA) | Out-Null
+            } else {
+                Write-Warning "[Unbind]   KeFlushSingleTb not found - TLB not explicitly flushed"
+            }
+        } catch {
+            Write-Warning "[Unbind]   TLB flush failed: $_"
+        }
+
+        # Free user buffer
+        $KHNtApi::VirtualFree($BaseVA, [IntPtr]::Zero, $MEM_RELEASE) | Out-Null
+    }
 }
 #endregion
 #region Read & Write
@@ -5010,7 +5148,7 @@ try {
 
     # Bind Kernel Address to user
     #[Int64]$TargetVA = (Get-NtBuildNumber).VA
-    #$BindRet = Map-KernelAddress -Handle $hFile -TargetVA $TargetVA
+    #$BindRet = Map-KernelAddress -Handle $hFile -TargetVA $TargetVA #-Kernel -TargetPid ?
     #[Marshal]::ReadInt16($BindRet.Pointer)
     #UnMap-KernelAddress -BindResult $BindRet
 

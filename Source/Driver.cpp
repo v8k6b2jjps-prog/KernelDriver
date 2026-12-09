@@ -1097,6 +1097,228 @@ NTSTATUS HandleFreePool(PFREE_POOL_REQUEST Req) {
 }
 
 // -------------------------------------------------------------------------
+// TLB Flush — proper MM-aware shootdown via KeFlushSingleTb
+// -------------------------------------------------------------------------
+using fnKeFlushSingleTb = VOID(NTAPI*)(PVOID VirtualAddress, BOOLEAN AllProcessors);
+static fnKeFlushSingleTb g_KeFlushSingleTb = nullptr;
+
+static VOID FlushTlbAllProcessors(PVOID VA) {
+    if (g_KeFlushSingleTb) {
+        g_KeFlushSingleTb(VA, TRUE);
+    }
+}
+
+// ── Helper: map a physical RAM page without MmMapIoSpace ────────
+static PVOID MapPhysicalRamPage(ULONGLONG AlignedPA, PMDL* OutMdl) {
+    *OutMdl = NULL;
+
+    PHYSICAL_ADDRESS pa;
+    pa.QuadPart = (LONGLONG)AlignedPA;
+
+    // Fast path: page already has a system VA
+    PVOID va = MmGetVirtualForPhysical(pa);
+    if (va)
+        return va;
+
+    // Slow path: build an MDL for one PFN and map it
+    PMDL mdl = IoAllocateMdl(NULL, PAGE_SIZE, FALSE, FALSE, NULL);
+    if (!mdl)
+        return NULL;
+
+    MmBuildMdlForNonPagedPool(mdl);
+    PFN_NUMBER* pfnArray = MmGetMdlPfnArray(mdl);
+    pfnArray[0] = (PFN_NUMBER)(AlignedPA >> PAGE_SHIFT);
+    mdl->MdlFlags |= MDL_PAGES_LOCKED;
+    mdl->ByteCount = PAGE_SIZE;
+    mdl->ByteOffset = 0;
+
+    va = MmMapLockedPagesSpecifyCache(
+        mdl, KernelMode, MmCached, NULL, FALSE, NormalPagePriority
+    );
+    if (!va) {
+        IoFreeMdl(mdl);
+        return NULL;
+    }
+
+    *OutMdl = mdl;
+    return va;
+}
+
+static VOID UnmapPhysicalRamPage(PVOID Va, PMDL Mdl) {
+    if (Mdl) {
+        MmUnmapLockedPages(Va, Mdl);
+        IoFreeMdl(Mdl);
+    }
+    // mdl == NULL → came from MmGetVirtualForPhysical, nothing to unmap
+}
+
+// -------------------------------------------------------------------------
+// 20. Bind / Unbind User PTE — reuses existing walker + VA→PA
+// -------------------------------------------------------------------------
+NTSTATUS HandleBindUnbindUserPte(PBIND_USER_PTE_REQUEST Req, BOOLEAN IsRestore) {
+    if (!Req || Req->UserVA == 0)
+        return STATUS_INVALID_PARAMETER;
+
+    // Bind needs KernelVA; Unbind needs saved PtePA + OriginalPte + WrittenPte
+    if (!IsRestore && Req->KernelVA == 0)
+        return STATUS_INVALID_PARAMETER;
+    if (IsRestore && (Req->UserPtePA == 0 || Req->OriginalPte == 0 || Req->WrittenPte == 0))
+        return STATUS_INVALID_PARAMETER;
+
+    const ULONGLONG PFN_MASK = 0x0000FFFFFFFFF000ULL;
+    const ULONGLONG PAGE_MASK = ~0xFFFULL;
+
+    NTSTATUS status;
+
+    // ── BIND path ───────────────────────────────────────────────
+    if (!IsRestore) {
+        Req->UserPtePA = 0;
+        Req->OriginalPte = 0;
+        Req->TargetPA = 0;
+        Req->WrittenPte = 0;
+        Req->InternalStatus = 0;
+
+        // 1. Resolve kernel VA → PA using existing ConvertVaToPa
+        ULONGLONG targetPA = 0;
+        status = ConvertVaToPa(
+            Req->TargetPid,
+            (PVOID)Req->KernelVA,
+            FALSE,     // No lock needed for kernel pages
+            &targetPA
+        );
+        if (!NT_SUCCESS(status)) {
+            Req->InternalStatus = status;
+            return status;
+        }
+        Req->TargetPA = targetPA;
+
+        ULONGLONG targetPFN = targetPA & PFN_MASK;
+
+        // 2. Walk user VA page tables using existing WalkPageTablesForProcess
+        WALK_PAGE_TABLES_REQUEST walk = { 0 };
+        walk.ProcessId = Req->ProcessId;
+        walk.VirtualAddress = Req->UserVA;
+
+        status = WalkPageTablesForProcess(&walk);
+        if (!NT_SUCCESS(status) || walk.FailedLevel != 0) {
+            Req->InternalStatus = NT_SUCCESS(status) ? STATUS_NOT_FOUND : status;
+            return Req->InternalStatus;
+        }
+
+        // Reject large pages — PTE remapping only works on 4KB pages
+        if (walk.PageSize != 0x1000) {
+            Req->InternalStatus = STATUS_NOT_SUPPORTED;
+            return STATUS_NOT_SUPPORTED;
+        }
+
+        // 3. Derive PTE physical address from PDE (same math as your ps1)
+        ULONGLONG ptPageBase = walk.Pde & PFN_MASK;
+        ULONGLONG ptIndex = (Req->UserVA >> 12) & 0x1FFULL;
+        ULONGLONG ptePA = ptPageBase + (ptIndex * 8);
+        Req->UserPtePA = ptePA;
+
+        // 4. Map PTE page, CAS write
+        ULONGLONG pageOffset = ptePA & 0xFFF;
+        ULONGLONG alignedPtePA = ptePA & PAGE_MASK;
+
+        PMDL pteMdl = NULL;
+        PVOID mappedPage = MapPhysicalRamPage(alignedPtePA, &pteMdl);
+        if (!mappedPage) {
+            Req->InternalStatus = STATUS_INSUFFICIENT_RESOURCES;
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        __try {
+            volatile LONGLONG* pteSlot =
+                (volatile LONGLONG*)((PUCHAR)mappedPage + pageOffset);
+
+            LONGLONG origVal = *pteSlot;
+            Req->OriginalPte = (ULONGLONG)origVal;
+
+            // Preserve original flags (Accessed, Dirty, caching, NX, etc.),
+            // only swap the PFN — matches what the working BYOVD version does
+            ULONGLONG newPte = ((ULONGLONG)origVal & ~PFN_MASK) | targetPFN;
+
+            // CAS — catch if OS modified PTE between walk and now
+            LONGLONG prev = InterlockedCompareExchange64(
+                (volatile LONGLONG*)pteSlot,
+                (LONGLONG)newPte,
+                origVal
+            );
+
+            if (prev != origVal) {
+                UnmapPhysicalRamPage(mappedPage, pteMdl);
+                Req->InternalStatus = STATUS_RETRY;
+                return STATUS_RETRY;
+            }
+
+            MemoryBarrier();
+            Req->WrittenPte = newPte;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            UnmapPhysicalRamPage(mappedPage, pteMdl);
+            Req->InternalStatus = GetExceptionCode();
+            return GetExceptionCode();
+        }
+
+        UnmapPhysicalRamPage(mappedPage, pteMdl);
+
+        // 5. Flush TLB on all cores
+        FlushTlbAllProcessors((PVOID)(Req->UserVA & PAGE_MASK));
+
+        Req->InternalStatus = STATUS_SUCCESS;
+        return STATUS_SUCCESS;
+    }
+
+    // ── UNBIND path ─────────────────────────────────────────────
+    ULONGLONG ptePA = Req->UserPtePA;
+    ULONGLONG pageOffset = ptePA & 0xFFF;
+    ULONGLONG alignedPtePA = ptePA & PAGE_MASK;
+
+    PMDL pteMdl = NULL;
+    PVOID mappedPage = MapPhysicalRamPage(alignedPtePA, &pteMdl);
+    if (!mappedPage) {
+        Req->InternalStatus = STATUS_INSUFFICIENT_RESOURCES;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    status = STATUS_SUCCESS;
+
+    __try {
+        volatile LONGLONG* pteSlot =
+            (volatile LONGLONG*)((PUCHAR)mappedPage + pageOffset);
+
+        // CAS — only restore if PTE still holds what WE wrote
+        LONGLONG prev = InterlockedCompareExchange64(
+            (volatile LONGLONG*)pteSlot,
+            (LONGLONG)Req->OriginalPte,
+            (LONGLONG)Req->WrittenPte
+        );
+
+        if (prev != (LONGLONG)Req->WrittenPte) {
+            Req->InternalStatus = STATUS_DATA_OVERRUN;
+            status = STATUS_DATA_OVERRUN;
+        }
+        else {
+            MemoryBarrier();
+            Req->InternalStatus = STATUS_SUCCESS;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        status = GetExceptionCode();
+        Req->InternalStatus = status;
+    }
+
+    UnmapPhysicalRamPage(mappedPage, pteMdl);
+
+    if (NT_SUCCESS(status)) {
+        FlushTlbAllProcessors((PVOID)(Req->UserVA & PAGE_MASK));
+    }
+
+    return status;
+}
+
+// -------------------------------------------------------------------------
 // IRP Dispatchers & DriverEntry
 // -------------------------------------------------------------------------
 NTSTATUS DispatchCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
@@ -1119,6 +1341,26 @@ NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     PVOID sysBuf = Irp->AssociatedIrp.SystemBuffer;
 
     switch (code) {
+    case IOCTL_BIND_USER_PTE:
+        if (inLen >= sizeof(BIND_USER_PTE_REQUEST) && outLen >= sizeof(BIND_USER_PTE_REQUEST)) {
+            status = HandleBindUnbindUserPte((PBIND_USER_PTE_REQUEST)sysBuf, FALSE);
+            if (NT_SUCCESS(status)) info = sizeof(BIND_USER_PTE_REQUEST);
+        }
+        else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+
+    case IOCTL_UNBIND_USER_PTE:
+        if (inLen >= sizeof(BIND_USER_PTE_REQUEST) && outLen >= sizeof(BIND_USER_PTE_REQUEST)) {
+            status = HandleBindUnbindUserPte((PBIND_USER_PTE_REQUEST)sysBuf, TRUE);
+            if (NT_SUCCESS(status)) info = sizeof(BIND_USER_PTE_REQUEST);
+        }
+        else {
+            status = STATUS_BUFFER_TOO_SMALL;
+        }
+        break;
+
     case IOCTL_VA_TO_PA:
         if (inLen >= sizeof(VA_TO_PA_REQUEST) && outLen >= sizeof(VA_TO_PA_REQUEST)) {
             auto req = (PVA_TO_PA_REQUEST)sysBuf;
@@ -1468,6 +1710,9 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
 
     UNICODE_STRING obTempName = RTL_CONSTANT_STRING(L"ObMakeTemporaryObject");
     g_ObMakeTemporaryObject = (fnObMakeTemporaryObject)MmGetSystemRoutineAddress(&obTempName);
+
+    UNICODE_STRING flushName = RTL_CONSTANT_STRING(L"KeFlushSingleTb");
+    g_KeFlushSingleTb = (fnKeFlushSingleTb)MmGetSystemRoutineAddress(&flushName);
 
     UNICODE_STRING devName = RTL_CONSTANT_STRING(DEVICE_NAME);
     UNICODE_STRING symLink = RTL_CONSTANT_STRING(SYMBOLIC_NAME);
