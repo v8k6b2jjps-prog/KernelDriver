@@ -164,7 +164,7 @@ try {
 
     # Bind Kernel Address to user
     #[Int64]$TargetVA = (Get-NtBuildNumber).VA
-    #$BindRet = Map-KernelAddress -Handle $hFile -TargetVA $TargetVA
+    #$BindRet = Map-KernelAddress -Handle $hFile -TargetVA $TargetVA #-Kernel -TargetPid ?
     #[Marshal]::ReadInt16($BindRet.Pointer)
     #UnMap-KernelAddress -BindResult $BindRet
 
