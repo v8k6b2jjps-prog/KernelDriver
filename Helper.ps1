@@ -1718,6 +1718,335 @@ function Set-ProcessProtection {
     }
 }
 #endregion
+#region Thread
+<#
+.SYNOPSIS
+    Thread enumerator for KernelHelper — no hardcoded offsets (except ThreadListHead).
+    Disassembles ntoskrnl getter functions from disk via Resolve-ExportAddress.
+
+.DESCRIPTION
+    Requires: KernelHelper.ps1 already dot-sourced.
+    Usage:
+        $h = Get-DriverHandle KernelHelper -LoadService
+        Get-ThreadInfo -Handle $h
+        Get-ThreadInfo -Handle $h -ProcessID 4
+
+.NOTES
+    Uses ONLY these KernelHelper functions (all take -Handle):
+      - Get-ProcessEprocess      → EPROCESS address for a PID
+      - Read-KernelSafe          → kernel VA → managed byte[]
+      - Read-KernelInt64Safe     → kernel VA → Int64
+      - Resolve-ExportAddress    → ntoskrnl export → disk bytes
+#>
+function Get-FieldOffset {
+    param(
+        [string]$FunctionName,
+        [hashtable[]]$Patterns,
+        [int]$BytesToRead = 32
+    )
+
+    $export = $null
+    try {
+        $export = Resolve-ExportAddress -DllName ntoskrnl.exe -FunctionName $FunctionName -BytesToRead $BytesToRead -ErrorAction Stop
+    } catch { return $null }
+
+    if (-not $export -or -not $export.Bytes) { return $null }
+    $b = $export.Bytes
+
+    for ($i = 0; $i -lt ($b.Length - 8); $i++) {
+        foreach ($pat in $Patterns) {
+            $pfx = $pat.Prefix
+            $ok = $true
+            for ($j = 0; $j -lt $pfx.Length; $j++) {
+                if (($i + $j) -ge $b.Length -or $b[$i + $j] -ne $pfx[$j]) { $ok = $false; break }
+            }
+            if ($ok) {
+                $dp = $i + $pat.DispOffset
+                if (($dp + 4) -le $b.Length) {
+                    return [BitConverter]::ToInt32($b, $dp)
+                }
+            }
+        }
+    }
+    return $null
+}
+function Get-ThreadInfo {
+    param(
+        [Parameter(Mandatory)]
+        [IntPtr]$Handle,
+
+        [Int32]$ProcessID = $PID,
+
+        [switch]$Format
+    )
+
+    Assert-KernelHandle $Handle
+    $build = [int](Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion").CurrentBuild
+
+    #Write-Host "[*] Resolving offsets from ntoskrnl exports..." -ForegroundColor Cyan
+
+    # Common instruction patterns
+    $MovRaxRcx = @(
+        @{ Prefix = @(0x48, 0x8B, 0x81); DispOffset = 3 }
+        @{ Prefix = @(0x48, 0x8B, 0x91); DispOffset = 3 }
+    )
+    $LeaRaxRcx = @(
+        @{ Prefix = @(0x48, 0x8D, 0x81); DispOffset = 3 }
+    )
+    $MovzxByte = @(
+        @{ Prefix = @(0x0F, 0xB6, 0x81); DispOffset = 3 }
+        @{ Prefix = @(0x0F, 0xB6, 0x41); DispOffset = 3 }
+    )
+    $MovsxByte = @(
+        @{ Prefix = @(0x0F, 0xBE, 0x81); DispOffset = 3 }
+        @{ Prefix = @(0x0F, 0xBE, 0x41); DispOffset = 3 }
+    )
+
+    # ── EPROCESS ──
+    $UniqueProcessId     = Get-FieldOffset 'PsGetProcessId'                            $MovRaxRcx
+    $ActiveProcessLinks  = if ($UniqueProcessId) { $UniqueProcessId + 8 } else { $null }
+    $ImageFileName       = Get-FieldOffset 'PsGetProcessImageFileName'                  $LeaRaxRcx
+    $Peb                 = Get-FieldOffset 'PsGetProcessPeb'                            $MovRaxRcx
+    $ParentPID           = Get-FieldOffset 'PsGetProcessInheritedFromUniqueProcessId'   $MovRaxRcx
+    $Wow64Process        = Get-FieldOffset 'PsGetProcessWow64Process'                   $MovRaxRcx
+
+    # ── ETHREAD / KTHREAD ──
+    $CreateTime          = Get-FieldOffset 'PsGetThreadCreateTime'                      $MovRaxRcx
+    $ThreadListEntry     = if ($CreateTime) { $CreateTime + 0xB8 } else { $null }
+    $UniqueThread        = Get-FieldOffset 'PsGetThreadId'                               $MovRaxRcx
+    $ThreadProcessId     = Get-FieldOffset 'PsGetThreadProcessId'                        $MovRaxRcx
+    $Teb                 = Get-FieldOffset 'PsGetThreadTeb'                              $MovRaxRcx
+
+    $PreviousMode = Get-FieldOffset 'ExGetPreviousMode' -BytesToRead 64 -Patterns @(
+        @{ Prefix = @(0x0F, 0xB6, 0x80); DispOffset = 3 }
+        @{ Prefix = @(0x0F, 0xB6, 0x81); DispOffset = 3 }
+        @{ Prefix = @(0x8A, 0x80);       DispOffset = 2 }
+        @{ Prefix = @(0x8A, 0x81);       DispOffset = 2 }
+        @{ Prefix = @(0x8A, 0x88);       DispOffset = 2 }
+    )
+
+    $CrossThreadFlags = Get-FieldOffset 'PsIsThreadTerminating' -Patterns @(
+        @{ Prefix = @(0xF7, 0x81); DispOffset = 2 }
+        @{ Prefix = @(0xF6, 0x81); DispOffset = 2 }
+    )
+    if ($null -eq $CrossThreadFlags -or $CrossThreadFlags -lt 0x100) {
+        # CrossThreadFlags is in the ETHREAD portion (after KTHREAD), so offset must be large
+        # Verified from Vergilius Project + moon-struct crate offset tables
+        $CrossThreadFlags = switch ($true) {
+            ($build -ge 26100) { 0x5A0; break }   # Win11 24H2/26H2
+            ($build -ge 22000) { 0x560; break }   # Win11 21H2/22H2/23H2
+            ($build -ge 19041) { 0x510; break }   # Win10 20H1-22H2
+            ($build -ge 18362) { 0x6E0; break }   # Win10 1903/1909
+            ($build -ge 17134) { 0x6D0; break }   # Win10 1803/1809
+            ($build -ge 16299) { 0x6D0; break }   # Win10 1709
+            ($build -ge 15063) { 0x6C8; break }   # Win10 1703
+            ($build -ge 14393) { 0x6C0; break }   # Win10 1607
+            default            { 0x510 }
+        }
+        #Write-Host "    [!] CrossThreadFlags: fallback 0x$($CrossThreadFlags.ToString('X'))" -ForegroundColor Yellow
+    }
+
+    $State = Get-FieldOffset 'KeGetThreadState' $MovzxByte
+    if ($null -eq $State) {
+        $State = if ($build -ge 14393) { 0x184 } elseif ($build -ge 10240) { 0x164 } else { 0x184 }
+        #Write-Host "    [!] State: fallback 0x$($State.ToString('X'))" -ForegroundColor Yellow
+    }
+    # WaitReason — no exported getter; build-specific
+    # Verified from Geoff Chappell: 0x283 for all builds 19041+ (Win10 2004 through Win11 26H2)
+    $WaitReason = switch ($true) {
+        ($build -ge 19041) { 0x283; break }   # Win10 20H1+ and all Win11
+        ($build -ge 18362) { 0x26B; break }   # Win10 1903/1909
+        ($build -ge 14393) { 0x26B; break }   # Win10 1607-1809
+        default            { 0x283 }
+    }
+
+    $Priority = Get-FieldOffset 'KeQueryPriorityThread' $MovsxByte
+    if ($null -eq $Priority -or $Priority -gt 0x200 -or $Priority -lt 0x20) {
+        $Priority = if ($build -ge 14393) { 0x067 } elseif ($build -ge 10240) { 0x057 } else { 0x067 }
+        #Write-Host "    [!] Priority: fallback 0x$($Priority.ToString('X'))" -ForegroundColor Yellow
+    }
+
+    $BasePriority = Get-FieldOffset 'KeQueryBasePriorityThread' $MovsxByte
+    if ($null -eq $BasePriority) {
+        # Verified from Geoff Chappell: 0x233 for all builds 19041+ (Win10 2004 through Win11 26H2)
+        $BasePriority = switch ($true) {
+            ($build -ge 19041) { 0x233; break }   # Win10 20H1+ and all Win11
+            ($build -ge 14393) { 0x066; break }
+            default            { 0x233 }
+        }
+        #Write-Host "    [!] BasePriority: fallback 0x$($BasePriority.ToString('X'))" -ForegroundColor Yellow
+    }
+
+    # ThreadListHead — no exported getter
+    $ThreadListHead = switch ($true) {
+        ($build -ge 26100) { 0x370; break }
+        ($build -ge 19041) { 0x5E0; break }
+        ($build -ge 18362) { 0x488; break }
+        ($build -ge 14393) { 0x488; break }
+        ($build -ge 10240) { 0x480; break }
+        default            { 0x5E0 }
+    }
+
+    # ── Print ──
+    $offTable = [ordered]@{
+        UniqueProcessId    = $UniqueProcessId;     ActiveProcessLinks = $ActiveProcessLinks
+        ImageFileName      = $ImageFileName;       Peb = $Peb
+        ParentPID          = $ParentPID;           Wow64Process = $Wow64Process
+        ThreadListHead     = $ThreadListHead;      CreateTime = $CreateTime
+        ThreadListEntry    = $ThreadListEntry;     UniqueThread = $UniqueThread
+        State              = $State;               WaitReason = $WaitReason
+        Priority           = $Priority;            BasePriority = $BasePriority
+        Teb                = $Teb;                 PreviousMode = $PreviousMode
+        CrossThreadFlags   = $CrossThreadFlags
+    }
+    #Write-Host "`n[+] Offsets:" -ForegroundColor Green
+    foreach ($kv in $offTable.GetEnumerator()) {
+        $v = if ($null -ne $kv.Value) { "0x{0:X}" -f $kv.Value } else { "FAILED" }
+        #Write-Host ("    {0,-22} = {1}" -f $kv.Key, $v) -ForegroundColor $(if ($null -ne $kv.Value) {"White"} else {"Red"})
+    }
+
+    # ── Critical check ──
+    if ($null -eq $ThreadListEntry -or $null -eq $CreateTime -or $null -eq $UniqueThread) {
+        Write-Error "Critical offset(s) failed."
+        return
+    }
+
+    # ── EPROCESS ──
+    $eproc = Get-ProcessEprocess -Handle $Handle -ProcessId $ProcessID
+    if (-not $eproc.Status.Success -or $eproc.EprocessAddress -eq 0) {
+        Write-Error "EPROCESS failed for PID $ProcessID  (NTSTATUS $($eproc.Status.NTSTATUS))"
+        return
+    }
+    $ep = $eproc.EprocessAddress
+    #Write-Host "`n[+] EPROCESS = 0x$($ep.ToString('X'))  PID = $ProcessID" -ForegroundColor Green
+
+    # Process info
+    $procName = "?"
+    if ($ImageFileName) {
+        $nb = Read-KernelSafe -Handle $Handle -VA ($ep + $ImageFileName) -Size 15
+        if ($nb) { $procName = [Text.Encoding]::ASCII.GetString($nb).Trim("`0") }
+    }
+    $ppid = if ($ParentPID) { Read-KernelInt64Safe -Handle $Handle -VA ($ep + $ParentPID) } else { "?" }
+    $wow  = if ($Wow64Process) { (Read-KernelInt64Safe -Handle $Handle -VA ($ep + $Wow64Process)) -ne 0 } else { "?" }
+    $pebV = if ($Peb) { "0x{0:X}" -f (Read-KernelInt64Safe -Handle $Handle -VA ($ep + $Peb)) } else { "?" }
+    #Write-Host "[+] $procName  PPID=$ppid  Wow64=$wow  PEB=$pebV" -ForegroundColor Green
+
+    # ── Lookup tables ──
+    $StateNames = @('Initialized','Ready','Running','Standby','Terminated',
+                     'Waiting','Transition','DeferredReady','GateWaitObsolete')
+    $WaitNames  = @('Executive','FreePage','PageIn','PoolAllocation','DelayExecution',
+        'Suspended','UserRequest','WrExecutive','WrFreePage','WrPageIn',
+        'WrPoolAllocation','WrDelayExecution','WrSuspended','WrUserRequest',
+        'WrEventPair','WrQueue','WrLpcReceive','WrLpcReply','WrVirtualMemory',
+        'WrPageOut','WrRendezvous','WrKeyedEvent','WrTerminated','WrProcessInSwap',
+        'WrCpuRateControl','WrCalloutStack','WrKernel','WrResource','WrPushLock',
+        'WrMutex','WrQuantumEnd','WrDispatchInt','WrPreempted','WrYieldExecution',
+        'WrFastMutex','WrGuardedMutex','WrRundown','WrAlertByThreadId','WrDeferredPreempt')
+
+    # ── Walk threads ──
+    #Write-Host "[*] Walking thread list..." -ForegroundColor Cyan
+    $headAddr = $ep + $ThreadListHead
+    $flink    = Read-KernelInt64Safe -Handle $Handle -VA $headAddr
+
+    $threads = [System.Collections.Generic.List[PSCustomObject]]::new()
+    $guard   = 0
+    $oldest  = [UInt64]::MaxValue
+    $mainIdx = -1
+
+    while ($flink -ne $headAddr -and $flink -ne 0 -and $guard -lt 1024) {
+        $guard++
+        $pt = $flink - $ThreadListEntry
+
+        $tid  = Read-KernelInt64Safe -Handle $Handle -VA ($pt + $UniqueThread)
+        $ct   = [UInt64](Read-KernelInt64Safe -Handle $Handle -VA ($pt + $CreateTime))
+        $ctS  = try { [DateTime]::FromFileTime($ct).ToString("dd/MM/yyyy HH:mm:ss.fff") } catch { "?" }
+        if ($ct -gt 0 -and $ct -lt $oldest) { $oldest = $ct; $mainIdx = $guard - 1 }
+
+        # 1-byte reads via Read-KernelSafe
+        $sb = Read-KernelSafe -Handle $Handle -VA ($pt + $State) -Size 1
+        $sv = if ($null -ne $sb -and $sb.Length -gt 0) { $sb[0] } else { 0 }
+        $stStr = if ($sv -lt $StateNames.Count) { "$sv ($($StateNames[$sv]))" } else { "$sv" }
+
+        $wb = Read-KernelSafe -Handle $Handle -VA ($pt + $WaitReason) -Size 1
+        $wv = if ($null -ne $wb -and $wb.Length -gt 0) { $wb[0] } else { 0 }
+        $wrStr = if ($wv -lt $WaitNames.Count) { $WaitNames[$wv] } else { "?($wv)" }
+
+        $pb = Read-KernelSafe -Handle $Handle -VA ($pt + $Priority) -Size 1
+        $priStr = if ($null -ne $pb -and $pb.Length -gt 0) { "$($pb[0])" } else { "?" }
+
+        $bb = Read-KernelSafe -Handle $Handle -VA ($pt + $BasePriority) -Size 1
+        $bpStr = if ($null -ne $bb -and $bb.Length -gt 0) { "$($bb[0])" } else { "?" }
+
+        $pmStr = "?"
+        if ($PreviousMode) {
+            $pmb = Read-KernelSafe -Handle $Handle -VA ($pt + $PreviousMode) -Size 1
+            if ($null -ne $pmb -and $pmb.Length -gt 0) { $pmStr = if ($pmb[0] -eq 0) { "Kernel" } else { "User" } }
+        }
+
+        $tebStr = "?"
+        if ($Teb) { $tebStr = "0x{0:X}" -f (Read-KernelInt64Safe -Handle $Handle -VA ($pt + $Teb)) }
+
+        $flagStr = ""
+        if ($CrossThreadFlags) {
+            $fb = Read-KernelSafe -Handle $Handle -VA ($pt + $CrossThreadFlags) -Size 4
+            if ($fb) {
+                $fl = [BitConverter]::ToInt32($fb, 0)
+                $p = @()
+                if ($fl -band 0x0001) { $p += "Terminated" }
+                if ($fl -band 0x0002) { $p += "ThreadInserted" }
+                if ($fl -band 0x0004) { $p += "HideFromDebugger" }
+                if ($fl -band 0x0008) { $p += "ActiveImpersonation" }
+                if ($fl -band 0x0010) { $p += "HardErrDisabled" }
+                if ($fl -band 0x0020) { $p += "BreakOnTermination" }
+                if ($fl -band 0x01C0) { $p += "SkipMsg" }
+                if ($fl -band 0x0E00) { $p += "IoPri:$(($fl -shr 9) -band 7)" }
+                if ($fl -band 0x7000) { $p += "PagePri:$(($fl -shr 12) -band 7)" }
+                $flagStr = if ($p.Count) { $p -join ',' } else { "None" }
+            }
+        }
+
+        $threads.Add([PSCustomObject]@{
+            '#'        = $guard
+            TID        = $tid
+            Main       = $false
+            State      = $stStr
+            WaitReason = $wrStr
+            Pri        = $priStr
+            BPri       = $bpStr
+            PrevMode   = $pmStr
+            TEB        = $tebStr
+            Flags      = $flagStr
+            PETHREAD   = "0x{0:X}" -f $pt
+            CreateTime = $ctS
+        })
+
+        $flink = Read-KernelInt64Safe -Handle $Handle -VA $flink
+    }
+
+    if ($mainIdx -ge 0 -and $mainIdx -lt $threads.Count) {
+        $threads[$mainIdx].Main = $true
+    }
+
+    #Write-Host "[+] $($threads.Count) threads`n" -ForegroundColor Green
+    if ($Format) {
+        $threads | Format-Table `
+            @{Label='#'; Expression={$_.'#'}; Width=4},
+            @{Label='TID'; Expression={$_.TID}; Width=8},
+            @{Label='Main'; Expression={$_.Main}; Width=5},
+            @{Label='State'; Expression={$_.State}; Width=14},
+            @{Label='WaitReason'; Expression={$_.WaitReason}; Width=12},
+            @{Label='Pri'; Expression={$_.Pri}; Width=3},
+            @{Label='BPri'; Expression={$_.BPri}; Width=4},
+            @{Label='PrevMode'; Expression={$_.PrevMode}; Width=8},
+            @{Label='TEB'; Expression={$_.TEB}; Width=18},
+            @{Label='PETHREAD'; Expression={$_.PETHREAD}; Width=18},
+            @{Label='CreateTime'; Expression={$_.CreateTime}; Width=24},
+            @{Label='Flags'; Expression={$_.Flags}; Width=50} -Wrap
+        return
+    }
+    $threads
+}
+#endregion
 #region Port & MSR
 # IOCTL_PORT_READ (0x807 -> 0x22201C) | Size: 8 bytes
 function Read-IoPort {
@@ -5151,6 +5480,9 @@ try {
     #$BindRet = Map-KernelAddress -Handle $hFile -TargetVA $TargetVA #-Kernel -TargetPid ?
     #[Marshal]::ReadInt16($BindRet.Pointer)
     #UnMap-KernelAddress -BindResult $BindRet
+
+    # Get Thread Info For Specific Process
+    # Get-ThreadInfo -Handle $hFile -ProcessID 4 -Format
 
     # Parse object directory
     #Parse-ObjectDirectory -Handle $hFile

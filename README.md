@@ -82,7 +82,8 @@ These helpers don't use a dedicated IOCTL — they compose existing IOCTL wrappe
 - **Driver mapping:** manual PE/IAT/relocation mapping into kernel space
 - **Callbacks:** enumeration and removal/disabling across notify & object lists
 - **PTE binding:** mapping kernel VAs into user space via PTE/TLB manipulation
-- **Object directory:** recursive NT object namespace traversal and driver/symlink resolution[cite: 5]
+- **Object directory:** recursive NT object namespace traversal and driver/symlink resolution
+- **Thread & offset discovery:** `ntoskrnl` export pattern scanning, build fallbacks, and `EPROCESS.ThreadListHead` walking
 
 | Function | Description |
 |:--|:--|
@@ -95,7 +96,8 @@ These helpers don't use a dedicated IOCTL — they compose existing IOCTL wrappe
 | `UnMap-KernelAddress` | Restores `OriginalPTE`, flushes TLB via `KeFlushSingleTb`, and frees the user buffer via `VirtualFree` |
 | `Invoke-VARead` | Safe kernel VA reader with bounds check, `NtHandle` cleanup, and optional `Int64` output |
 | `Parse-DriverFromDevice` | Resolves owning driver name/path from a device body or symlink with `DriverCache` |
-| `Parse-ObjectDirectory` | Walks the NT object directory tree starting at `ObpRootDirectoryObject` with loop detection and `-FilterPath` / `-AsObject` |[cite: 4, 5]
+| `Parse-ObjectDirectory` | Walks the NT object directory tree starting at `ObpRootDirectoryObject` with loop detection and `-FilterPath` / `-AsObject` |
+| `Get-ThreadInfo` | Resolves `EPROCESS`/`ETHREAD`/`KTHREAD` offsets and walks `ThreadListHead` to report Process threads Information |
 
 **Supported Signers:** `None` · `Authenticode` · `CodeGen` · `Antimalware` · `Lsa` · `Windows` · `WinTcb` · `WinSystem` · `App`
 
