@@ -1721,7 +1721,7 @@ function Set-ProcessProtection {
 #region Thread
 <#
 .SYNOPSIS
-    Thread enumerator for KernelHelper — no hardcoded offsets (except ThreadListHead).
+    Thread enumerator for KernelHelper  no hardcoded offsets (except ThreadListHead).
     Disassembles ntoskrnl getter functions from disk via Resolve-ExportAddress.
 
 .DESCRIPTION
@@ -1733,10 +1733,10 @@ function Set-ProcessProtection {
 
 .NOTES
     Uses ONLY these KernelHelper functions (all take -Handle):
-      - Get-ProcessEprocess      → EPROCESS address for a PID
-      - Read-KernelSafe          → kernel VA → managed byte[]
-      - Read-KernelInt64Safe     → kernel VA → Int64
-      - Resolve-ExportAddress    → ntoskrnl export → disk bytes
+      - Get-ProcessEprocess      - EPROCESS address for a PID
+      - Read-KernelSafe          - kernel VA - managed byte[]
+      - Read-KernelInt64Safe     - kernel VA - Int64
+      - Resolve-ExportAddress    - ntoskrnl export - disk bytes
 #>
 function Get-FieldOffset {
     param(
@@ -1802,7 +1802,7 @@ function Get-ThreadInfo {
         @{ Prefix = @(0x0F, 0xBE, 0x41); DispOffset = 3 }
     )
 
-    # ── EPROCESS ──
+    # -- EPROCESS --
     $UniqueProcessId     = Get-FieldOffset 'PsGetProcessId'                            $MovRaxRcx
     $ActiveProcessLinks  = if ($UniqueProcessId) { $UniqueProcessId + 8 } else { $null }
     $ImageFileName       = Get-FieldOffset 'PsGetProcessImageFileName'                  $LeaRaxRcx
@@ -1810,7 +1810,7 @@ function Get-ThreadInfo {
     $ParentPID           = Get-FieldOffset 'PsGetProcessInheritedFromUniqueProcessId'   $MovRaxRcx
     $Wow64Process        = Get-FieldOffset 'PsGetProcessWow64Process'                   $MovRaxRcx
 
-    # ── ETHREAD / KTHREAD ──
+    # -- ETHREAD / KTHREAD --
     $CreateTime          = Get-FieldOffset 'PsGetThreadCreateTime'                      $MovRaxRcx
     $ThreadListEntry     = if ($CreateTime) { $CreateTime + 0xB8 } else { $null }
     $UniqueThread        = Get-FieldOffset 'PsGetThreadId'                               $MovRaxRcx
@@ -1851,7 +1851,7 @@ function Get-ThreadInfo {
         $State = if ($build -ge 14393) { 0x184 } elseif ($build -ge 10240) { 0x164 } else { 0x184 }
         #Write-Host "    [!] State: fallback 0x$($State.ToString('X'))" -ForegroundColor Yellow
     }
-    # WaitReason — no exported getter; build-specific
+    # WaitReason  no exported getter; build-specific
     # Verified from Geoff Chappell: 0x283 for all builds 19041+ (Win10 2004 through Win11 26H2)
     $WaitReason = switch ($true) {
         ($build -ge 19041) { 0x283; break }   # Win10 20H1+ and all Win11
@@ -1877,7 +1877,7 @@ function Get-ThreadInfo {
         #Write-Host "    [!] BasePriority: fallback 0x$($BasePriority.ToString('X'))" -ForegroundColor Yellow
     }
 
-    # ThreadListHead — no exported getter
+    # ThreadListHead  no exported getter
     $ThreadListHead = switch ($true) {
         ($build -ge 26100) { 0x370; break }
         ($build -ge 19041) { 0x5E0; break }
@@ -1887,7 +1887,7 @@ function Get-ThreadInfo {
         default            { 0x5E0 }
     }
 
-    # ── Print ──
+    # -- Print --
     $offTable = [ordered]@{
         UniqueProcessId    = $UniqueProcessId;     ActiveProcessLinks = $ActiveProcessLinks
         ImageFileName      = $ImageFileName;       Peb = $Peb
@@ -1905,13 +1905,13 @@ function Get-ThreadInfo {
         #Write-Host ("    {0,-22} = {1}" -f $kv.Key, $v) -ForegroundColor $(if ($null -ne $kv.Value) {"White"} else {"Red"})
     }
 
-    # ── Critical check ──
+    # -- Critical check --
     if ($null -eq $ThreadListEntry -or $null -eq $CreateTime -or $null -eq $UniqueThread) {
         Write-Error "Critical offset(s) failed."
         return
     }
 
-    # ── EPROCESS ──
+    # -- EPROCESS --
     $eproc = Get-ProcessEprocess -Handle $Handle -ProcessId $ProcessID
     if (-not $eproc.Status.Success -or $eproc.EprocessAddress -eq 0) {
         Write-Error "EPROCESS failed for PID $ProcessID  (NTSTATUS $($eproc.Status.NTSTATUS))"
@@ -1931,7 +1931,7 @@ function Get-ThreadInfo {
     $pebV = if ($Peb) { "0x{0:X}" -f (Read-KernelInt64Safe -Handle $Handle -VA ($ep + $Peb)) } else { "?" }
     #Write-Host "[+] $procName  PPID=$ppid  Wow64=$wow  PEB=$pebV" -ForegroundColor Green
 
-    # ── Lookup tables ──
+    # -- Lookup tables --
     $StateNames = @('Initialized','Ready','Running','Standby','Terminated',
                      'Waiting','Transition','DeferredReady','GateWaitObsolete')
     $WaitNames  = @('Executive','FreePage','PageIn','PoolAllocation','DelayExecution',
@@ -1943,7 +1943,7 @@ function Get-ThreadInfo {
         'WrMutex','WrQuantumEnd','WrDispatchInt','WrPreempted','WrYieldExecution',
         'WrFastMutex','WrGuardedMutex','WrRundown','WrAlertByThreadId','WrDeferredPreempt')
 
-    # ── Walk threads ──
+    # -- Walk threads --
     #Write-Host "[*] Walking thread list..." -ForegroundColor Cyan
     $headAddr = $ep + $ThreadListHead
     $flink    = Read-KernelInt64Safe -Handle $Handle -VA $headAddr
@@ -2034,7 +2034,7 @@ function Get-ThreadInfo {
             @{Label='TID'; Expression={$_.TID}; Width=8},
             @{Label='Main'; Expression={$_.Main}; Width=5},
             @{Label='State'; Expression={$_.State}; Width=14},
-            @{Label='WaitReason'; Expression={$_.WaitReason}; Width=12},
+            @{Label='WaitReason'; Expression={$_.WaitReason}; Width=15},
             @{Label='Pri'; Expression={$_.Pri}; Width=3},
             @{Label='BPri'; Expression={$_.BPri}; Width=4},
             @{Label='PrevMode'; Expression={$_.PrevMode}; Width=8},
@@ -3670,7 +3670,7 @@ function Enum-Callback {
         [string]$Type,
 
         [switch]$Erase,
-
+        [switch]$Force,
         [int]$Slot = -1
     )
 
@@ -3798,8 +3798,16 @@ function Enum-Callback {
 
             if ($callResult.ReturnValue -eq 0) {
                 Write-Host "[+] $Type callback slot $Slot removed via $($apiInfo.Api). NTSTATUS=0x$("{0:X}" -f $callResult.ReturnValue)" -ForegroundColor Green
+            } elseif ($Force.IsPresent) {
+                Write-Warning "$($apiInfo.Api) returned NTSTATUS=0x$("{0:X}" -f $callResult.ReturnValue) � -Force specified, nullifying slot $Slot."
+
+                # --- FORCE: nullify the 8-byte slot pointer in the callback array ---
+                $slotVA    = $arrayVA + ($Slot * 8)
+                $zeroBytes = [byte[]]::new(8)
+                Write-KernelVaMemory -Handle $Handle -TargetVA $slotVA -Bytes $zeroBytes
+                Write-Host "[+] Slot $Slot nullified at 0x$("{0:X}" -f $slotVA)." -ForegroundColor Yellow
             } else {
-                Write-Warning "$($apiInfo.Api) returned NTSTATUS=0x$("{0:X}" -f $callResult.ReturnValue)"
+                Write-Warning "$($apiInfo.Api) returned NTSTATUS=0x$("{0:X}" -f $callResult.ReturnValue). Use -Force to nullify the slot directly."
             }
         }
     }
@@ -3826,6 +3834,7 @@ function Enum-Callback {
         $flink = Get-Int64FromBytes -Bytes $headBytes -Offset 0
 
         if (-not $Erase) {
+
             # --- ENUMERATE ---
             $results = @()
             $current = $flink
@@ -3853,8 +3862,9 @@ function Enum-Callback {
             }
 
             return $results
-        }
-        else {
+
+        } else {
+
             # --- ERASE via CmUnRegisterCallback(Cookie) ---
             $current = $flink
             $idx     = 0
@@ -5482,7 +5492,7 @@ try {
     #UnMap-KernelAddress -BindResult $BindRet
 
     # Get Thread Info For Specific Process
-    # Get-ThreadInfo -Handle $hFile -ProcessID 4 -Format
+    #Get-ThreadInfo -Handle $hFile -ProcessID $PID -Format
 
     # Parse object directory
     #Parse-ObjectDirectory -Handle $hFile
