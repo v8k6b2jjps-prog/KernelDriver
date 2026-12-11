@@ -46,6 +46,7 @@ All IOCTLs: `FILE_DEVICE_UNKNOWN` · `METHOD_BUFFERED` · `FILE_ANY_ACCESS`
 |:---:|:--|:--|:--|
 | `0x809` | `IOCTL_VA_TO_PA` | `Convert-VirtualToPhysicalAddress` | VA → PA translation for kernel or process VA (`KeStackAttachProcess`), optional page lock |
 | `0x80F` | `IOCTL_WALK_PAGE_TABLES` | `Resolve-PageTableWalk` | Manual 4-level x64 page walk: CR3 → PML4E → PDPTE → PDE → PTE. Reports 4KB / 2MB / 1GB pages |
+| — | — | `Resolve-KernelPhysicalAddress` | PFN database scan using `MiSystemPartition` page runs and `MiIdentifyPfn` to match target page |
 
 ### Hardware I/O
 
@@ -82,8 +83,7 @@ These helpers don't use a dedicated IOCTL — they compose existing IOCTL wrappe
 - **Driver mapping:** manual PE/IAT/relocation mapping into kernel space
 - **Callbacks:** enumeration and removal/disabling across notify & object lists
 - **PTE binding:** mapping kernel VAs into user space via PTE/TLB manipulation
-- **Object directory:** recursive NT object namespace traversal and driver/symlink resolution
-- **Thread & offset discovery:** `ntoskrnl` export pattern scanning, build fallbacks, and `EPROCESS.ThreadListHead` walking
+- **Object directory:** recursive NT object namespace traversal and driver/symlink resolution[cite: 5]
 
 | Function | Description |
 |:--|:--|
@@ -96,8 +96,7 @@ These helpers don't use a dedicated IOCTL — they compose existing IOCTL wrappe
 | `UnMap-KernelAddress` | Restores `OriginalPTE`, flushes TLB via `KeFlushSingleTb`, and frees the user buffer via `VirtualFree` |
 | `Invoke-VARead` | Safe kernel VA reader with bounds check, `NtHandle` cleanup, and optional `Int64` output |
 | `Parse-DriverFromDevice` | Resolves owning driver name/path from a device body or symlink with `DriverCache` |
-| `Parse-ObjectDirectory` | Walks the NT object directory tree starting at `ObpRootDirectoryObject` with loop detection and `-FilterPath` / `-AsObject` |
-| `Get-ThreadInfo` | Resolves `EPROCESS`/`ETHREAD`/`KTHREAD` offsets and walks `ThreadListHead` to report Process threads Information |
+| `Parse-ObjectDirectory` | Walks the NT object directory tree starting at `ObpRootDirectoryObject` with loop detection and `-FilterPath` / `-AsObject` |[cite: 4, 5]
 
 **Supported Signers:** `None` · `Authenticode` · `CodeGen` · `Antimalware` · `Lsa` · `Windows` · `WinTcb` · `WinSystem` · `App`
 
@@ -131,9 +130,8 @@ sc start KernelHelper
 
 ### Use
 ```powershell
-# ---------------------------------------------------------------------------
-# Configuration & Handle Validation
-# ---------------------------------------------------------------------------
+lear-Host
+Write-Host
 
 if (-not (Test-Path Function:\Invoke-SeValidateImageHeaderHook)) {
   Write-Error "Load PPLcontrol.ps1 for missing exports"
@@ -164,11 +162,25 @@ try {
     # Enum Callbacks
     # Enum-Callback -Handle $hFile -Type Process
 
+    # VA-PA Helpers
+    $ntMod  = Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe'
+    $ntBase = [Int64]$ntMod.ImageBase
+
+    # SuperFetch
+    Resolve-KernelPhysicalAddress -Handle $hFile -TargetVA $ntBase
+    # Cr3 PageTableWalk
+    Resolve-PageTableWalk -Handle $hFile -VA64 ([Int64]$ntBase) -ProcessID 4 | select -ExpandProperty PhysicalAddress
+    # MmGetPhysicalAddress
+    Convert-VirtualToPhysicalAddress -Handle $hFile -VirtualAddress $ntBase  | select -ExpandProperty PhysicalAddress
+
     # Bind Kernel Address to user
     #[Int64]$TargetVA = (Get-NtBuildNumber).VA
     #$BindRet = Map-KernelAddress -Handle $hFile -TargetVA $TargetVA #-Kernel -TargetPid ?
     #[Marshal]::ReadInt16($BindRet.Pointer)
     #UnMap-KernelAddress -BindResult $BindRet
+
+    # Get Thread Info For Specific Process
+    #Get-ThreadInfo -Handle $hFile -ProcessID $PID -Format
 
     # Parse object directory
     #Parse-ObjectDirectory -Handle $hFile

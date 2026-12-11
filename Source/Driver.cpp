@@ -531,6 +531,13 @@ NTSTATUS ReadKernelVaToNewUserBuffer(PVOID TargetVA, SIZE_T Size, PVOID* OutUser
         return STATUS_INVALID_PARAMETER;
     }
 
+    ULONG_PTR startAddr = reinterpret_cast<ULONG_PTR>(TargetVA);
+    if (startAddr > MAXULONG_PTR - Size) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    *OutUserBuffer = nullptr;
+
     PVOID kTmp = ExAllocatePool2(POOL_FLAG_NON_PAGED, Size, 'rvMK');
     if (!kTmp) return STATUS_INSUFFICIENT_RESOURCES;
 
@@ -540,8 +547,18 @@ NTSTATUS ReadKernelVaToNewUserBuffer(PVOID TargetVA, SIZE_T Size, PVOID* OutUser
 
     NTSTATUS status = MmCopyMemory(kTmp, srcAddr, Size, MM_COPY_MEMORY_VIRTUAL, &copied);
     if (!NT_SUCCESS(status) || copied != Size) {
-        ExFreePoolWithTag(kTmp, 'rvMK');
-        return NT_SUCCESS(status) ? STATUS_PARTIAL_COPY : status;
+        if (!MmIsAddressValid(TargetVA)) {
+            ExFreePoolWithTag(kTmp, 'rvMK');
+            return NT_SUCCESS(status) ? STATUS_PARTIAL_COPY : status;
+        }
+
+        __try {
+            RtlMoveMemory(kTmp, TargetVA, Size);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            ExFreePoolWithTag(kTmp, 'rvMK');
+            return GetExceptionCode();
+        }
     }
 
     PVOID userAllocBase = nullptr;
