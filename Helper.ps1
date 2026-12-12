@@ -1291,12 +1291,17 @@ function Resolve-KernelPhysicalAddress {
         }
 
         $headerBuf = Invoke-VARead -Handle $hFile -VA $runBlockVa -BlockSize 0x10
-        if ($null -eq $headerBuf -or $headerBuf.Length -lt 8) {
-            if ($Log) { Write-Warning "Failed to read page-run header." }
+        if ($null -eq $headerBuf -or $headerBuf.Length -lt 0x10) {
+            if ($Log) { Write-Warning "Failed to read _PHYSICAL_MEMORY_DESCRIPTOR header." }
             return $null
         }
 
-        $runCount      = [Int64][BitConverter]::ToInt64($headerBuf, 0)
+        # _PHYSICAL_MEMORY_DESCRIPTOR:
+        #   +0x00 : ULONG     NumberOfRuns  (4 bytes, followed by 4 bytes alignment)
+        #   +0x08 : ULONGLONG NumberOfPages (8 bytes)
+        #   +0x10 : _PHYSICAL_MEMORY_RUN Run[1]
+        $runCount      = [UInt32][BitConverter]::ToUInt32($headerBuf, 0)
+        $totalPages    = [UInt64][BitConverter]::ToUInt64($headerBuf, 8)
         $entriesBaseVa = $runBlockVa + 0x10
         $ranges        = @()
 
@@ -1306,24 +1311,27 @@ function Resolve-KernelPhysicalAddress {
             Write-Host ("miSysPartAddr : 0x{0:X16}" -f $miSysPartAddr)
             Write-Host ("idPfnAddr     : 0x{0:X16}" -f $idPfnAddr)
             Write-Host ("pfnDbBase     : 0x{0:X16}" -f $pfnDbBase)
-            Write-Host ("runBlockVa    : 0x{0:X16}" -f $runBlockVa)
+            Write-Host ("runBlockVa    : 0x{0:X16} (NumberOfRuns={1}, NumberOfPages={2})" -f $runBlockVa, $runCount, $totalPages)
         }
 
-        for ($i = 0L; $i -lt $runCount; $i++) {
-            $pairVa  = $entriesBaseVa + ($i * 16L)
+        for ($i = 0; $i -lt $runCount; $i++) {
+            $pairVa  = $entriesBaseVa + ([Int64]$i * 16L)
             $pairBuf = Invoke-VARead -Handle $hFile -VA $pairVa -BlockSize 16
             if ($null -eq $pairBuf -or $pairBuf.Length -lt 16) { break }
 
-            $startPfn = [Int64][BitConverter]::ToInt64($pairBuf, 0)
-            $pfnCount = [Int64][BitConverter]::ToInt64($pairBuf, 8)
-            if ($pfnCount -le 0L) { break }
+            # _PHYSICAL_MEMORY_RUN:
+            #   +0x00 : ULONGLONG BasePage  (8 bytes)
+            #   +0x08 : ULONGLONG PageCount (8 bytes)
+            $startPfn = [Int64][BitConverter]::ToUInt64($pairBuf, 0)
+            $pfnCount = [Int64][BitConverter]::ToUInt64($pairBuf, 8)
+            if ($pfnCount -le 0L) { continue }
 
             $endPfn    = $startPfn + $pfnCount - 1L
             $baseBytes = $startPfn -shl 12
             $sizeBytes = $pfnCount -shl 12
 
             $ranges += ,([PSCustomObject]@{
-                Index     = $i
+                Index     = [Int64]$i
                 BaseBytes = $baseBytes
                 SizeBytes = $sizeBytes
                 BasePfn   = $startPfn
@@ -5967,10 +5975,10 @@ try {
     # Job here  
 
     # Read Firmware tables
-    # Format-FirmwareTables -Handle $hFile
+    #Format-FirmwareTables -Handle $hFile
     
     # Enum Callbacks
-    # Enum-Callback -Handle $hFile -Type Process
+    #Enum-Callback -Handle $hFile -Type Process
 
     # VA-PA Helpers
     $ntMod  = Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe'
@@ -5979,7 +5987,7 @@ try {
     # self-mapped PTE walk
     Resolve-VaToPa -Handle $hFile -Va $ntBase
     # SuperFetch Reverse walk
-    Resolve-KernelPhysicalAddress -Handle $hFile -TargetVA $ntBase -Mode Fast
+    Resolve-KernelPhysicalAddress -Handle $hFile -TargetVA $ntBase #-Mode Kernel
     # Cr3 Page Table Walk
     Resolve-PageTableWalk -Handle $hFile -VA64 ([Int64]$ntBase) -ProcessID 4 | select -ExpandProperty PhysicalAddress
     # MmGetPhysicalAddress Api
