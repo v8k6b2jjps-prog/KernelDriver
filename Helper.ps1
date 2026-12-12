@@ -1556,6 +1556,161 @@ $kernelMatcher = {
         }
     }
 }
+function Resolve-VaToPa {
+    param(
+        [Parameter(Mandatory = $true)]
+        [IntPtr]$Handle,
+        [Parameter(Mandatory = $true)]
+        [Int64]$Va,
+        [switch]$Log
+    )
+
+    # MmGetPhysicalAddress
+    # MiGetPhysicalAddress 
+    # MiFillPteHierarchy
+    # MI_READ_PTE_LOCK_FREE
+    # MiGetSystemRegionType
+
+    $ntMod  = Get-KernelModuleInfo -Handle $Handle -ModuleName 'ntoskrnl.exe'
+    $ntBase = [Int64]$ntMod.ImageBase
+    $GetPte = Resolve-SymbolRva -FunctionName 'MiGetPteAddress'
+    $code   = Invoke-VARead -Handle $Handle -VA ($ntBase + [Int64]$GetPte) -BlockSize 55
+
+    if ($null -eq $code -or $code.Length -lt 24) {
+        if ($Log) { Write-Warning "Failed to read MiGetPteAddress bytes." }
+        return $null
+    }
+
+    $parseMiGetPte = {
+        param([byte[]]$Bytes)
+
+        $result = [PSCustomObject]@{
+            Found   = $false
+            Mask    = [Int64]0x7FFFFFFFF8
+            PteBase = 0L
+        }
+
+        if ($null -eq $Bytes -or $Bytes.Length -lt 14) {
+            return $result
+        }
+
+        $shrIdx = -1
+        for ($i = 0; $i -le ($Bytes.Length - 4); $i++) {
+            if ($Bytes[$i] -eq 0x48 -and $Bytes[$i + 1] -eq 0xC1 -and $Bytes[$i + 2] -eq 0xE9 -and $Bytes[$i + 3] -eq 0x09) {
+                $shrIdx = $i
+                break
+            }
+        }
+
+        if ($shrIdx -lt 0) {
+            return $result
+        }
+
+        $movCount = 0
+        for ($j = $shrIdx + 4; $j -le ($Bytes.Length - 10); $j++) {
+            if ($Bytes[$j] -eq 0x48 -and $Bytes[$j + 1] -eq 0xB8) {
+                $movCount++
+                if ($movCount -eq 1) {
+                    $result.Mask = [BitConverter]::ToInt64($Bytes, $j + 2)
+                }
+                elseif ($movCount -eq 2) {
+                    $result.PteBase = [BitConverter]::ToInt64($Bytes, $j + 2)
+                    $result.Found   = ($result.PteBase -lt 0L)
+                    break
+                }
+            }
+        }
+
+        return $result
+    }
+    $info = & $parseMiGetPte -Bytes @($code)
+    if (-not $info.Found -or $info.PteBase -ge 0L) {
+        if ($Log) { Write-Warning "Failed to extract valid kernel PteBase from MiGetPteAddress." }
+        return $null
+    }
+
+    [Int64]$mask    = $info.Mask
+    [Int64]$pteBase = $info.PteBase
+
+    [Int64]$pteVa = $pteBase + (($Va    -shr 9) -band $mask)
+    [Int64]$pdeVa = $pteBase + (($pteVa -shr 9) -band $mask)
+    [Int64]$ppeVa = $pteBase + (($pdeVa -shr 9) -band $mask)
+    [Int64]$pxeVa = $pteBase + (($ppeVa -shr 9) -band $mask)
+
+    if ($Log) {
+        Write-Host ("PteBase : 0x{0:X16}" -f $pteBase)
+        Write-Host ("Mask    : 0x{0:X16}" -f $mask)
+        Write-Host ("VA      : 0x{0:X16}" -f $Va)
+        Write-Host ("PXE     : 0x{0:X16}" -f $pxeVa)
+        Write-Host ("PPE     : 0x{0:X16}" -f $ppeVa)
+        Write-Host ("PDE     : 0x{0:X16}" -f $pdeVa)
+        Write-Host ("PTE     : 0x{0:X16}" -f $pteVa)
+    }
+
+    $levels = @(
+        @{ Name = 'PXE'; Addr = $pxeVa }
+        @{ Name = 'PPE'; Addr = $ppeVa }
+        @{ Name = 'PDE'; Addr = $pdeVa }
+    )
+
+    foreach ($lvl in $levels) {
+        if ($lvl.Addr -ge 0L) {
+            if ($Log) { Write-Warning ("[{0}] Non-kernel VA 0x{1:X16}" -f $lvl.Name, $lvl.Addr) }
+            return $null
+        }
+
+        $bytes = Invoke-VARead -Handle $Handle -VA $lvl.Addr -BlockSize 8
+        if ($null -eq $bytes -or $bytes.Length -lt 8) {
+            if ($Log) { Write-Warning ("[{0}] Invoke-VARead failed at 0x{1:X16}" -f $lvl.Name, $lvl.Addr) }
+            return $null
+        }
+
+        $val = [BitConverter]::ToInt64($bytes, 0)
+        if ($Log) {
+            Write-Host ("[{0}] Val = 0x{1:X16} (P={2}, PS={3})" -f $lvl.Name, $val, (($val -band 1L) -ne 0L), (($val -band 0x80L) -ne 0L))
+        }
+
+        if (($val -band 1L) -eq 0L) {
+            if ($Log) { Write-Warning ("[{0}] Not present at 0x{1:X16}" -f $lvl.Name, $lvl.Addr) }
+            return $null
+        }
+
+        if ($lvl.Name -in @('PPE', 'PDE') -and (($val -band 0x80L) -ne 0L)) {
+            $pageShift = if ($lvl.Name -eq 'PPE') { 30 } else { 21 }
+            $pageMask  = ([Int64]1 -shl $pageShift) - 1L
+            $pfn       = ($val -shr 12) -band [Int64]0xFFFFFFFFF
+            $paLarge   = (($pfn -shl 12) -band (-bnot $pageMask)) -bor ($Va -band $pageMask)
+            if ($Log) { Write-Host ("[{0}] Large page hit -> PA: 0x{1:X16}" -f $lvl.Name, $paLarge) }
+            return $paLarge
+        }
+    }
+
+    if ($pteVa -ge 0L) {
+        if ($Log) { Write-Warning ("[PTE] Non-kernel VA 0x{0:X16}" -f $pteVa) }
+        return $null
+    }
+
+    $pteBytes = Invoke-VARead -Handle $Handle -VA $pteVa -BlockSize 8
+    if ($null -eq $pteBytes -or $pteBytes.Length -lt 8) {
+        if ($Log) { Write-Warning ("[PTE] Invoke-VARead failed at 0x{0:X16}" -f $pteVa) }
+        return $null
+    }
+
+    $pteVal = [BitConverter]::ToInt64($pteBytes, 0)
+    if ($Log) {
+        Write-Host ("[PTE] Val = 0x{0:X16} (P={1})" -f $pteVal, (($pteVal -band 1L) -ne 0L))
+    }
+
+    if (($pteVal -band 1L) -eq 0L) {
+        if ($Log) { Write-Warning ("[PTE] Not present at 0x{0:X16}" -f $pteVa) }
+        return $null
+    }
+
+    [Int64]$pfn = ($pteVal -shr 12) -band [Int64]0xFFFFFFFFF
+    [Int64]$pa  = ($pfn -shl 12) -bor ($Va -band [Int64]0xFFF)
+    if ($Log) { Write-Host ("[PA ] Resolved: 0x{0:X16}" -f $pa) }
+    return $pa
+}
 function Resolve-VaToModule {
     param(
         [Parameter(Mandatory)][Int64]$VA,
@@ -5821,11 +5976,13 @@ try {
     $ntMod  = Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe'
     $ntBase = [Int64]$ntMod.ImageBase
 
-    # SuperFetch
+    # self-mapped PTE walk
+    Resolve-VaToPa -Handle $hFile -Va $ntBase
+    # SuperFetch Reverse walk
     Resolve-KernelPhysicalAddress -Handle $hFile -TargetVA $ntBase -Mode Fast
-    # Cr3 PageTableWalk
+    # Cr3 Page Table Walk
     Resolve-PageTableWalk -Handle $hFile -VA64 ([Int64]$ntBase) -ProcessID 4 | select -ExpandProperty PhysicalAddress
-    # MmGetPhysicalAddress
+    # MmGetPhysicalAddress Api
     Convert-VirtualToPhysicalAddress -Handle $hFile -VirtualAddress $ntBase  | select -ExpandProperty PhysicalAddress
 
     # Bind Kernel Address to user
@@ -5838,7 +5995,7 @@ try {
     #Get-ThreadInfo -Handle $hFile -ProcessID $PID -Format
 
     # Parse object directory
-    #Parse-ObjectDirectory -Handle $hFile
+    # Parse-ObjectDirectory -Handle $hFile
 
     # Read kernel VA & map PA -> user VA
     # $ntVA = [Int64](Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe').ImageBase

@@ -47,6 +47,7 @@ All IOCTLs: `FILE_DEVICE_UNKNOWN` · `METHOD_BUFFERED` · `FILE_ANY_ACCESS`
 | `0x809` | `IOCTL_VA_TO_PA` | `Convert-VirtualToPhysicalAddress` | VA → PA translation for kernel or process VA (`KeStackAttachProcess`), optional page lock |
 | `0x80F` | `IOCTL_WALK_PAGE_TABLES` | `Resolve-PageTableWalk` | Manual 4-level x64 page walk: CR3 → PML4E → PDPTE → PDE → PTE. Reports 4KB / 2MB / 1GB pages |
 | — | — | `Resolve-KernelPhysicalAddress` | PFN database scan using `MiSystemPartition` page runs and `MiIdentifyPfn` to match target page |
+| — | — | `Resolve-VaToPa` | Self-mapped PTE walk extracting `PteBase` and mask from `MiGetPteAddress`, checking 4KB / 2MB / 1GB pages |
 
 ### Hardware I/O
 
@@ -130,7 +131,7 @@ sc start KernelHelper
 
 ### Use
 ```powershell
-lear-Host
+Clear-Host
 Write-Host
 
 if (-not (Test-Path Function:\Invoke-SeValidateImageHeaderHook)) {
@@ -166,11 +167,13 @@ try {
     $ntMod  = Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe'
     $ntBase = [Int64]$ntMod.ImageBase
 
-    # SuperFetch
-    Resolve-KernelPhysicalAddress -Handle $hFile -TargetVA $ntBase
-    # Cr3 PageTableWalk
+    # self-mapped PTE walk
+    Resolve-VaToPa -Handle $hFile -Va $ntBase
+    # SuperFetch Reverse walk
+    Resolve-KernelPhysicalAddress -Handle $hFile -TargetVA $ntBase -Mode Fast
+    # Cr3 Page Table Walk
     Resolve-PageTableWalk -Handle $hFile -VA64 ([Int64]$ntBase) -ProcessID 4 | select -ExpandProperty PhysicalAddress
-    # MmGetPhysicalAddress
+    # MmGetPhysicalAddress Api
     Convert-VirtualToPhysicalAddress -Handle $hFile -VirtualAddress $ntBase  | select -ExpandProperty PhysicalAddress
 
     # Bind Kernel Address to user
@@ -183,7 +186,7 @@ try {
     #Get-ThreadInfo -Handle $hFile -ProcessID $PID -Format
 
     # Parse object directory
-    #Parse-ObjectDirectory -Handle $hFile
+    # Parse-ObjectDirectory -Handle $hFile
 
     # Read kernel VA & map PA -> user VA
     # $ntVA = [Int64](Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe').ImageBase
