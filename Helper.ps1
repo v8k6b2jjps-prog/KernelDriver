@@ -1358,7 +1358,7 @@ $resolveU4FlagMask = {
     $zeroU64 = [UInt64]0
 
     if ($IdPfnAddr -ne 0L) {
-        $rawBuf = Invoke-VARead -Handle $Handle -VA $IdPfnAddr -BlockSize $MaxScanBytes
+        $rawBuf = Invoke-VARead -Handle $hFile -VA $IdPfnAddr -BlockSize $MaxScanBytes
         if ($null -ne $rawBuf) {
             [byte[]]$bytes = $rawBuf
             $scanLen = [Math]::Min($bytes.Length, $MaxScanBytes)
