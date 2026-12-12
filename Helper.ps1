@@ -1348,56 +1348,68 @@ function Resolve-KernelPhysicalAddress {
 $resolveU4FlagMask = {
     param(
         [Int64]$IdPfnAddr,
-        [int]$MaxScanBytes = 0x180,
+        [int]$MaxScanBytes = 0x200,
         [int]$OsBuild = [System.Environment]::OSVersion.Version.Build
     )
 
-    $minImm  = [UInt64]0x100000000
-    $maxImm  = [UInt64]0x4000000000000000
-    $oneU64  = [UInt64]1
-    $zeroU64 = [UInt64]0
+    function Test-HasBitwiseContext {
+        param(
+            [byte[]]$Buf,
+            [int]$StartAfter,
+            [int]$Window = 20
+        )
+        $end = [Math]::Min($Buf.Length - 2, $StartAfter + $Window)
+        for ($j = [Math]::Max(0, $StartAfter); $j -lt $end; $j++) {
+            $b0 = $Buf[$j]
+            $b1 = $Buf[$j + 1]
+            if (($b0 -in 0x48, 0x49, 0x4C) -and ($b1 -in 0x85, 0x23)) {
+                return $true
+            }
+            if ($b0 -eq 0x0F -and $b1 -eq 0xBA -and (($j + 2) -lt $Buf.Length) -and (($Buf[$j + 2] -band 0xF8) -eq 0xE0)) {
+                return $true
+            }
+        }
+        return $false
+    }
 
     if ($IdPfnAddr -ne 0L) {
         $rawBuf = Invoke-VARead -Handle $hFile -VA $IdPfnAddr -BlockSize $MaxScanBytes
-        if ($null -ne $rawBuf) {
+        if ($null -ne $rawBuf -and $rawBuf.Length -ge 4) {
             [byte[]]$bytes = $rawBuf
-            $scanLen = [Math]::Min($bytes.Length, $MaxScanBytes)
+            $scanLen = [Math]::Min($bytes.Length - 4, $MaxScanBytes)
 
-            for ($i = 0; $i -lt $scanLen - 3; $i++) {
-                # Pattern A: bt <reg64>, <imm8>  =>  [REX] 0F BA (E0..E7) <bitIndex>
-                if ($bytes[$i] -eq 0x0F -and $bytes[$i + 1] -eq 0xBA -and
-                    ($bytes[$i + 2] -band 0xF8) -eq 0xE0) {
-
+            for ($i = 0; $i -lt $scanLen; $i++) {
+                # Pattern A: [REX] 0F BA E0..E7 <imm8> (e.g. 48 0F BA E0 28 on Windows 11)
+                if ($bytes[$i] -eq 0x0F -and $bytes[$i + 1] -eq 0xBA -and (($bytes[$i + 2] -band 0xF8) -eq 0xE0)) {
                     $bitIndex = [int]$bytes[$i + 3]
-                    if ($bitIndex -ge 32 -and $bitIndex -le 62) {
-                        $instOffset = if ($i -gt 0 -and ($bytes[$i - 1] -band 0xF0) -eq 0x40) { $i - 1 } else { $i }
-                        $mask       = ([Int64]1 -shl $bitIndex)
+                    $instStart = if ($i -gt 0 -and ($bytes[$i - 1] -band 0xF0) -eq 0x40) { $i - 1 } else { $i }
+                    $instLen = ($i + 4) - $instStart
 
+                    if ($bitIndex -ge 32 -and $bitIndex -le 48) {
+                        $mask = ([Int64]1 -shl $bitIndex)
                         return [PSCustomObject]@{
                             FlagMask  = $mask
                             BitIndex  = $bitIndex
-                            OffsetHex = ('0x{0:X}' -f $instOffset)
-                            Source    = ('Pattern: bt reg64, imm8 at 0x{0:X}' -f $instOffset)
+                            OffsetHex = ('0x{0:X}' -f $instStart)
+                            Source    = ('Pattern: bt imm8 at 0x{0:X} (bit {1})' -f $instStart, $bitIndex)
                         }
                     }
+                    $i += [Math]::Max(0, $instLen - 1)
+                    continue
                 }
 
-                # Pattern B: mov <reg64>, <imm64>  =>  (48..4F) (B8..BF) <8-byte imm64>
-                if ($i + 9 -lt $scanLen -and
-                    ($bytes[$i] -band 0xF8) -eq 0x48 -and ($bytes[$i + 1] -band 0xF8) -eq 0xB8) {
-
+                # Pattern B: mov reg64, imm64 (48..4F B8..BF <8-byte imm64>) with bitwise context (e.g. 0x1000000000 on Windows 10)
+                if (($i + 9) -lt $bytes.Length -and (($bytes[$i] -band 0xF8) -eq 0x48) -and (($bytes[$i + 1] -band 0xF8) -eq 0xB8)) {
                     $imm64 = [System.BitConverter]::ToUInt64($bytes, $i + 2)
-                    if ($imm64 -ge $minImm -and $imm64 -le $maxImm -and
-                        (($imm64 -band ($imm64 - $oneU64)) -eq $zeroU64)) {
-
+                    if ($imm64 -ge 0x100000000L -and (($imm64 -band ($imm64 - 1L)) -eq 0L)) {
                         $bitIndex = [int][Math]::Log([double]$imm64, 2)
-                        $mask     = [Int64]$imm64
-
-                        return [PSCustomObject]@{
-                            FlagMask  = $mask
-                            BitIndex  = $bitIndex
-                            OffsetHex = ('0x{0:X}' -f $i)
-                            Source    = ('Pattern: mov reg64, imm64 at 0x{0:X}' -f $i)
+                        if ($bitIndex -ge 32 -and $bitIndex -le 48 -and (Test-HasBitwiseContext -Buf $bytes -StartAfter ($i + 10) -Window 20)) {
+                            return [PSCustomObject]@{
+                                FlagMask  = [Int64]$imm64
+                                BitIndex  = $bitIndex
+                                OffsetHex = ('0x{0:X}' -f $i)
+                                Source    = ('Pattern: mov imm64 at 0x{0:X} (bit {1})' -f $i, $bitIndex)
+                            }
                         }
                     }
                 }
@@ -1405,7 +1417,6 @@ $resolveU4FlagMask = {
         }
     }
 
-    # Fallback if read fails or no matching instruction appears in $MaxScanBytes
     $fallbackMask = if ($OsBuild -ge 22000) { [Int64]0x10000000000 } else { [Int64]0x1000000000 }
     $fallbackBit  = if ($OsBuild -ge 22000) { 40 } else { 36 }
 
