@@ -1229,6 +1229,10 @@ function Resolve-KernelPhysicalAddress {
         [Int64]$TargetVA = 0L,
 
         [Parameter(Mandatory = $false)]
+        [ValidateSet('Fast', 'Kernel')]
+        [string]$Mode = 'Fast',
+
+        [Parameter(Mandatory = $false)]
         [switch]$Log
     )
 
@@ -1340,9 +1344,158 @@ function Resolve-KernelPhysicalAddress {
             Write-Host ""
         }
 
+        #region Blocks
+$resolveU4FlagMask = {
+    param(
+        [Int64]$IdPfnAddr,
+        [int]$MaxScanBytes = 0x180,
+        [int]$OsBuild = [System.Environment]::OSVersion.Version.Build
+    )
+
+    $minImm  = [UInt64]0x100000000
+    $maxImm  = [UInt64]0x4000000000000000
+    $oneU64  = [UInt64]1
+    $zeroU64 = [UInt64]0
+
+    if ($IdPfnAddr -ne 0L) {
+        $rawBuf = Invoke-VARead -Handle $Handle -VA $IdPfnAddr -BlockSize $MaxScanBytes
+        if ($null -ne $rawBuf) {
+            [byte[]]$bytes = $rawBuf
+            $scanLen = [Math]::Min($bytes.Length, $MaxScanBytes)
+
+            for ($i = 0; $i -lt $scanLen - 3; $i++) {
+                # Pattern A: bt <reg64>, <imm8>  =>  [REX] 0F BA (E0..E7) <bitIndex>
+                if ($bytes[$i] -eq 0x0F -and $bytes[$i + 1] -eq 0xBA -and
+                    ($bytes[$i + 2] -band 0xF8) -eq 0xE0) {
+
+                    $bitIndex = [int]$bytes[$i + 3]
+                    if ($bitIndex -ge 32 -and $bitIndex -le 62) {
+                        $instOffset = if ($i -gt 0 -and ($bytes[$i - 1] -band 0xF0) -eq 0x40) { $i - 1 } else { $i }
+                        $mask       = ([Int64]1 -shl $bitIndex)
+
+                        return [PSCustomObject]@{
+                            FlagMask  = $mask
+                            BitIndex  = $bitIndex
+                            OffsetHex = ('0x{0:X}' -f $instOffset)
+                            Source    = ('Pattern: bt reg64, imm8 at 0x{0:X}' -f $instOffset)
+                        }
+                    }
+                }
+
+                # Pattern B: mov <reg64>, <imm64>  =>  (48..4F) (B8..BF) <8-byte imm64>
+                if ($i + 9 -lt $scanLen -and
+                    ($bytes[$i] -band 0xF8) -eq 0x48 -and ($bytes[$i + 1] -band 0xF8) -eq 0xB8) {
+
+                    $imm64 = [System.BitConverter]::ToUInt64($bytes, $i + 2)
+                    if ($imm64 -ge $minImm -and $imm64 -le $maxImm -and
+                        (($imm64 -band ($imm64 - $oneU64)) -eq $zeroU64)) {
+
+                        $bitIndex = [int][Math]::Log([double]$imm64, 2)
+                        $mask     = [Int64]$imm64
+
+                        return [PSCustomObject]@{
+                            FlagMask  = $mask
+                            BitIndex  = $bitIndex
+                            OffsetHex = ('0x{0:X}' -f $i)
+                            Source    = ('Pattern: mov reg64, imm64 at 0x{0:X}' -f $i)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    # Fallback if read fails or no matching instruction appears in $MaxScanBytes
+    $fallbackMask = if ($OsBuild -ge 22000) { [Int64]0x10000000000 } else { [Int64]0x1000000000 }
+    $fallbackBit  = if ($OsBuild -ge 22000) { 40 } else { 36 }
+
+    return [PSCustomObject]@{
+        FlagMask  = $fallbackMask
+        BitIndex  = $fallbackBit
+        OffsetHex = '-'
+        Source    = ("BuildFallback (Build={0})" -f $OsBuild)
+    }
+}
+$fastMatcher = {
+    param($hFile, $pfnEntryVa, $pfn, $offset, $targetPage, $pageMask, $highBit63, $flagMask, [bool]$Log)
+
+    $pfnBuf = Invoke-VARead -Handle $hFile -VA $pfnEntryVa -BlockSize 48
+    if ($null -eq $pfnBuf -or $pfnBuf.Length -lt 48) { return $null }
+
+    $pteLong = [Int64][BitConverter]::ToInt64($pfnBuf, 0x08)
+    $u4      = [Int64][BitConverter]::ToInt64($pfnBuf, 0x28)
+    $e1Byte  = $pfnBuf[0x22]
+
+    $flagBit36 = (($u4 -band $flagMask) -ne 0L)
+    if ($pteLong -eq 0L -or $flagBit36) { return $null }
+
+    $directVa  = $pteLong -band $pageMask
+    $candidate = if ($pteLong -lt 0L) { $pteLong } else { $pteLong -bor $highBit63 }
+    $pageVa    = (($candidate -shl 25) -shr 16) -band $pageMask
+
+    if ($pageVa -eq $targetPage -or $directVa -eq $targetPage) {
+        $pa = ($pfn -shl 12) + $offset
+        if ($Log) {
+            Write-Host ("  [MATCH] PFN=0x{0:X} ({0}) | e1=0x{1:X2} | EntryVA=0x{2:X16} | PageVA=0x{3:X16} | PA=0x{4:X16}" -f `
+                $pfn, $e1Byte, $pfnEntryVa, $pageVa, $pa)
+        }
+        return $pa
+    }
+
+    return $null
+}
+$kernelMatcher = {
+    param($hFile, $idPfnAddr, $outSlotPtr, $pfnEntryVa, $pfn, $offset, $targetPage, [bool]$Log)
+
+    [Marshal]::WriteInt64($outSlotPtr, 0,  0L)
+    [Marshal]::WriteInt64($outSlotPtr, 8,  0L)
+    [Marshal]::WriteInt64($outSlotPtr, 16, 0L)
+
+    [void](Invoke-KernelFunctionAtVa `
+        -Handle $hFile `
+        -FunctionVA $idPfnAddr `
+        -Args @($pfnEntryVa, $outSlotPtr.ToInt64()))
+
+    $entryVaResult = [Marshal]::ReadInt64($outSlotPtr, 16)
+    if ($entryVaResult -eq $targetPage) {
+        $pa = ($pfn -shl 12) + $offset
+        if ($Log) {
+            Write-Host ("  [MATCH] PFN=0x{0:X} ({0}) | EntryVA=0x{1:X16} | out[2]=0x{2:X16} | PA=0x{3:X16}" -f `
+                $pfn, $pfnEntryVa, $entryVaResult, $pa)
+        }
+        return $pa
+    }
+
+    return $null
+}
+        #endregion
+
         $outSlotPtr = Set-IntPtr -Size 24 -TypeSize ([Int64], [Int64], [Int64]) -Values (0L, 0L, 0L)
         $foundPa    = $null
         $scanned    = 0L
+
+        $pageMask   = [Int64]-bnot 0xFFF
+        $highBit63  = [Int64]0x8000000000000000
+
+        $osBuild  = [System.Environment]::OSVersion.Version.Build
+        $u4Info   = & $resolveU4FlagMask -IdPfnAddr $idPfnAddr -OsBuild $osBuild
+
+        if ($null -ne $u4Info -and $null -ne $u4Info.FlagMask -and $u4Info.FlagMask -ne 0L) {
+            $flagMask = [Int64]$u4Info.FlagMask
+        }
+        else {
+            # Fail-safe fallback when pattern detection is unavailable or inconclusive
+            $flagMask = if ($osBuild -ge 22000) {
+                # Win11 builds >= 22000 (bit 40)
+                # ( (*((_QWORD *)&v70 + 1) & 0x10000000000i64) != 0 )
+                [Int64]0x10000000000
+            }
+            else {
+                # Builds < 22000 (bit 36)
+                # if ( (v12 & 0x1000000000i64) == 0 )
+                [Int64]0x1000000000
+            }
+        }
 
         try {
             foreach ($r in $ranges) {
@@ -1359,23 +1512,16 @@ function Resolve-KernelPhysicalAddress {
                         (48L * $pfn) - [Int64]0x58000000000
                     }
 
-                    [Marshal]::WriteInt64($outSlotPtr, 0,  0L)
-                    [Marshal]::WriteInt64($outSlotPtr, 8,  0L)
-                    [Marshal]::WriteInt64($outSlotPtr, 16, 0L)
-
-                    [void](Invoke-KernelFunctionAtVa `
-                        -Handle $hFile `
-                        -FunctionVA $idPfnAddr `
-                        -Args @($pfnEntryVa, $outSlotPtr.ToInt64()))
-
                     $scanned++
-                    $entryVaResult = [Marshal]::ReadInt64($outSlotPtr, 16)
-                    if ($entryVaResult -eq $targetPage) {
-                        $foundPa = ($pfn -shl 12) + $offset
-                        if ($Log) {
-                            Write-Host ("  [MATCH] PFN=0x{0:X} ({0}) | EntryVA=0x{1:X16} | out[2]=0x{2:X16} | PA=0x{3:X16}" -f `
-                                $pfn, $pfnEntryVa, $entryVaResult, $foundPa)
-                        }
+                    $matchPa = if ($Mode -eq 'Kernel') {
+                        & $kernelMatcher $hFile $idPfnAddr $outSlotPtr $pfnEntryVa $pfn $offset $targetPage ([bool]$Log)
+                    }
+                    else {
+                        & $fastMatcher $hFile $pfnEntryVa $pfn $offset $targetPage $pageMask $highBit63 $flagMask ([bool]$Log)
+                    }
+
+                    if ($null -ne $matchPa) {
+                        $foundPa = $matchPa
                         break
                     }
                 }
@@ -5665,7 +5811,7 @@ try {
     $ntBase = [Int64]$ntMod.ImageBase
 
     # SuperFetch
-    Resolve-KernelPhysicalAddress -Handle $hFile -TargetVA $ntBase
+    Resolve-KernelPhysicalAddress -Handle $hFile -TargetVA $ntBase -Mode Fast
     # Cr3 PageTableWalk
     Resolve-PageTableWalk -Handle $hFile -VA64 ([Int64]$ntBase) -ProcessID 4 | select -ExpandProperty PhysicalAddress
     # MmGetPhysicalAddress
