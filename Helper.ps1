@@ -1435,34 +1435,6 @@ $resolveU4FlagMask = {
         Source    = ("BuildFallback (Build={0})" -f $OsBuild)
     }
 }
-$fastMatcher = {
-    param($hFile, $pfnEntryVa, $pfn, $offset, $targetPage, $pageMask, $highBit63, $flagMask, [bool]$Log)
-
-    $pfnBuf = Invoke-VARead -Handle $hFile -VA $pfnEntryVa -BlockSize 48
-    if ($null -eq $pfnBuf -or $pfnBuf.Length -lt 48) { return $null }
-
-    $pteLong = [Int64][BitConverter]::ToInt64($pfnBuf, 0x08)
-    $u4      = [Int64][BitConverter]::ToInt64($pfnBuf, 0x28)
-    $e1Byte  = $pfnBuf[0x22]
-
-    $flagBit36 = (($u4 -band $flagMask) -ne 0L)
-    if ($pteLong -eq 0L -or $flagBit36) { return $null }
-
-    $directVa  = $pteLong -band $pageMask
-    $candidate = if ($pteLong -lt 0L) { $pteLong } else { $pteLong -bor $highBit63 }
-    $pageVa    = (($candidate -shl 25) -shr 16) -band $pageMask
-
-    if ($pageVa -eq $targetPage -or $directVa -eq $targetPage) {
-        $pa = ($pfn -shl 12) + $offset
-        if ($Log) {
-            Write-Host ("  [MATCH] PFN=0x{0:X} ({0}) | e1=0x{1:X2} | EntryVA=0x{2:X16} | PageVA=0x{3:X16} | PA=0x{4:X16}" -f `
-                $pfn, $e1Byte, $pfnEntryVa, $pageVa, $pa)
-        }
-        return $pa
-    }
-
-    return $null
-}
 $kernelMatcher = {
     param($hFile, $idPfnAddr, $outSlotPtr, $pfnEntryVa, $pfn, $offset, $targetPage, [bool]$Log)
 
@@ -1517,32 +1489,80 @@ $kernelMatcher = {
         }
 
         try {
+            [int]$pfnSize   = 48
+            [int]$slabMax   = 1 * 1024 * 1024
+            [int]$pfnsPer   = [Math]::Floor($slabMax / $pfnSize)
+
             foreach ($r in $ranges) {
                 if ($Log) {
                     Write-Host ("Scanning Range[{0:D2}]: StartPfn=0x{1:X}, Count=0x{2:X}..." -f $r.Index, $r.BasePfn, $r.PfnCount)
                 }
 
-                for ($p = [Int64]0; $p -lt [Int64]$r.PfnCount; $p++) {
-                    $pfn = $r.BasePfn + $p
-                    $pfnEntryVa = if ($pfnDbBase -ne 0L) {
-                        $pfnDbBase + (48L * $pfn)
-                    }
-                    else {
-                        (48L * $pfn) - [Int64]0x58000000000
+                for ([Int64]$p = 0; $p -lt $r.PfnCount; $p += $pfnsPer) {
+
+                    [Int64]$pfn0  = $r.BasePfn + $p
+                    [int]$count   = [Math]::Min($pfnsPer, $r.PfnCount - $p)
+                    [int]$reqSize = $count * $pfnSize
+
+                    [Int64]$baseVa = if ($pfnDbBase -ne 0L) {
+                        $pfnDbBase + (48L * $pfn0)
+                    } else {
+                        (48L * $pfn0) - [Int64]0x58000000000
                     }
 
-                    $scanned++
-                    $matchPa = if ($Mode -eq 'Kernel') {
-                        & $kernelMatcher $hFile $idPfnAddr $outSlotPtr $pfnEntryVa $pfn $offset $targetPage ([bool]$Log)
-                    }
-                    else {
-                        & $fastMatcher $hFile $pfnEntryVa $pfn $offset $targetPage $pageMask $highBit63 $flagMask ([bool]$Log)
+                    if ($Mode -eq 'Kernel') {
+                        # Kernel mode: must call MiIdentifyPfn per entry — no batching
+                        for ([int]$s = 0; $s -lt $count; $s++) {
+                            [Int64]$pfn = $pfn0 + $s
+                            [Int64]$pfnEntryVa = $baseVa + ($s * 48)
+                            $scanned++
+                            $matchPa = & $kernelMatcher $hFile $idPfnAddr $outSlotPtr $pfnEntryVa $pfn $offset $targetPage ([bool]$Log)
+                            if ($null -ne $matchPa) { $foundPa = $matchPa; break }
+                        }
+                        if ($null -ne $foundPa) { break }
+                        continue
                     }
 
-                    if ($null -ne $matchPa) {
-                        $foundPa = $matchPa
-                        break
+                    # Fast mode: bulk read the slab
+                    [byte[]]$slabBuf = Invoke-VARead -Handle $hFile -VA $baseVa -BlockSize $reqSize
+                    if ($null -eq $slabBuf -or $slabBuf.Length -lt $pfnSize) { continue }
+
+                    [int]$actual = [Math]::Floor($slabBuf.Length / $pfnSize)
+
+                    for ([int]$s = 0; $s -lt $actual; $s++) {
+                        [int]$off = $s * $pfnSize
+
+                        [Int64]$pteLong = [BitConverter]::ToInt64($slabBuf, $off + 0x08)
+                        if ($pteLong -eq 0L) { $scanned++; continue }
+
+                        [Int64]$u4 = [BitConverter]::ToInt64($slabBuf, $off + 0x28)
+                        if (($u4 -band $flagMask) -ne 0L) { $scanned++; continue }
+
+                        [Int64]$directVa  = $pteLong -band $pageMask
+                        [Int64]$candidate = if ($pteLong -lt 0L) { $pteLong } else { $pteLong -bor $highBit63 }
+                        [Int64]$pageVa    = (($candidate -shl 25) -shr 16) -band $pageMask
+
+                        $scanned++
+
+                        if ($pageVa -eq $targetPage -or $directVa -eq $targetPage) {
+                            [Int64]$pfn        = $pfn0 + $s
+                            [Int64]$pfnEntryVa = $baseVa + $off
+                            $foundPa = ($pfn -shl 12) + $offset
+                            if ($Log) {
+                                [byte]$e1Byte = $slabBuf[$off + 0x22]
+                                Write-Host ("  [MATCH] PFN=0x{0:X} ({0}) | e1=0x{1:X2} | EntryVA=0x{2:X16} | PageVA=0x{3:X16} | PA=0x{4:X16}" -f `
+                                    $pfn, $e1Byte, $pfnEntryVa, $pageVa, $foundPa)
+                            }
+                            break
+                        }
                     }
+
+                    # advance scanned count for any entries we didn't reach (short read)
+                    if ($actual -lt $count -and $null -eq $foundPa) {
+                        $scanned += ($count - $actual)
+                    }
+
+                    if ($null -ne $foundPa) { break }
                 }
                 if ($null -ne $foundPa) { break }
             }
@@ -1579,66 +1599,15 @@ function Resolve-VaToPa {
     # MI_READ_PTE_LOCK_FREE
     # MiGetSystemRegionType
 
-    $ntMod  = Get-KernelModuleInfo -Handle $Handle -ModuleName 'ntoskrnl.exe'
-    $ntBase = [Int64]$ntMod.ImageBase
-    $GetPte = Resolve-SymbolRva -FunctionName 'MiGetPteAddress'
-    $code   = Invoke-VARead -Handle $Handle -VA ($ntBase + [Int64]$GetPte) -BlockSize 55
-
-    if ($null -eq $code -or $code.Length -lt 24) {
-        if ($Log) { Write-Warning "Failed to read MiGetPteAddress bytes." }
-        return $null
+    # Cache PteBase across calls
+    if (-not $script:_pteBase) {
+        $ntMod  = Get-KernelModuleInfo -Handle $Handle -ModuleName 'ntoskrnl.exe'
+        $PteRva = Resolve-SymbolRva -FunctionName 'MmPteBase'
+        $script:_pteBase = Invoke-VARead -Handle $Handle -VA ($ntMod.ImageBase + $PteRva) -AsLong
     }
 
-    $parseMiGetPte = {
-        param([byte[]]$Bytes)
-
-        $result = [PSCustomObject]@{
-            Found   = $false
-            Mask    = [Int64]0x7FFFFFFFF8
-            PteBase = 0L
-        }
-
-        if ($null -eq $Bytes -or $Bytes.Length -lt 14) {
-            return $result
-        }
-
-        $shrIdx = -1
-        for ($i = 0; $i -le ($Bytes.Length - 4); $i++) {
-            if ($Bytes[$i] -eq 0x48 -and $Bytes[$i + 1] -eq 0xC1 -and $Bytes[$i + 2] -eq 0xE9 -and $Bytes[$i + 3] -eq 0x09) {
-                $shrIdx = $i
-                break
-            }
-        }
-
-        if ($shrIdx -lt 0) {
-            return $result
-        }
-
-        $movCount = 0
-        for ($j = $shrIdx + 4; $j -le ($Bytes.Length - 10); $j++) {
-            if ($Bytes[$j] -eq 0x48 -and $Bytes[$j + 1] -eq 0xB8) {
-                $movCount++
-                if ($movCount -eq 1) {
-                    $result.Mask = [BitConverter]::ToInt64($Bytes, $j + 2)
-                }
-                elseif ($movCount -eq 2) {
-                    $result.PteBase = [BitConverter]::ToInt64($Bytes, $j + 2)
-                    $result.Found   = ($result.PteBase -lt 0L)
-                    break
-                }
-            }
-        }
-
-        return $result
-    }
-    $info = & $parseMiGetPte -Bytes @($code)
-    if (-not $info.Found -or $info.PteBase -ge 0L) {
-        if ($Log) { Write-Warning "Failed to extract valid kernel PteBase from MiGetPteAddress." }
-        return $null
-    }
-
-    [Int64]$mask    = $info.Mask
-    [Int64]$pteBase = $info.PteBase
+    [Int64]$pteBase = $script:_pteBase
+    [Int64]$mask    = 0x7FFFFFFFF8
 
     [Int64]$pteVa = $pteBase + (($Va    -shr 9) -band $mask)
     [Int64]$pdeVa = $pteBase + (($pteVa -shr 9) -band $mask)
@@ -5985,7 +5954,7 @@ try {
     $ntBase = [Int64]$ntMod.ImageBase
 
     # self-mapped PTE walk
-    Resolve-VaToPa -Handle $hFile -Va $ntBase
+    Resolve-VaToPa -Handle $hFile -Va $ntBase #-Log
     # SuperFetch Reverse walk
     Resolve-KernelPhysicalAddress -Handle $hFile -TargetVA $ntBase #-Mode Kernel
     # Cr3 Page Table Walk
