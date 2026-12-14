@@ -161,26 +161,32 @@ Write-Host
 
 try {
     
-    # Job here  
+    # Job here
 
     # Read Firmware tables
-    # Format-FirmwareTables -Handle $hFile
+    #Format-FirmwareTables -Handle $hFile
     
     # Enum Callbacks
-    # Enum-Callback -Handle $hFile -Type Process
+    #Enum-Callback -Handle $hFile -Type Process
 
     # VA-PA Helpers
     $ntMod  = Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe'
     $ntBase = [Int64]$ntMod.ImageBase
 
     # self-mapped PTE walk
-    Resolve-VaToPa -Handle $hFile -Va $ntBase
+    Resolve-VaToPa -Handle $hFile -Va $ntBase #-Log
     # SuperFetch Reverse walk
-    Resolve-KernelPhysicalAddress -Handle $hFile -TargetVA $ntBase -Mode Fast
+    Resolve-KernelPhysicalAddress -Handle $hFile -TargetVA $ntBase #-Mode Kernel
     # Cr3 Page Table Walk
     Resolve-PageTableWalk -Handle $hFile -VA64 ([Int64]$ntBase) -ProcessID 4 | select -ExpandProperty PhysicalAddress
     # MmGetPhysicalAddress Api
     Convert-VirtualToPhysicalAddress -Handle $hFile -VirtualAddress $ntBase  | select -ExpandProperty PhysicalAddress
+
+    #Get-ProcessList -Handle $hFile -Source CsrList | select -ExpandProperty Processes
+    #Get-EprocessInfo -Handle $hFile -ProcessId $PID
+
+    #Set-ProcessToken -Handle $hFile -SourcePid 4 -TargetPid $PID
+    #Set-ProcessProtection -Handle $hFile -ProcessId $PID -Signer WinTcb -Type PP
 
     # Bind Kernel Address to user
     #[Int64]$TargetVA = (Get-NtBuildNumber).VA
