@@ -79,31 +79,65 @@ All IOCTLs: `FILE_DEVICE_UNKNOWN` · `METHOD_BUFFERED` · `FILE_ANY_ACCESS`
 
 ## PowerShell-Only
 
-These helpers don't use a dedicated IOCTL — they compose existing IOCTL wrappers for:
+These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kernel` via `Invoke-UserPteBinding`, PTE-binding IOCTLs `0x222068` / `0x22206C` = `0x81A` / `0x81B`) for:
 - **Process protection:** `PS_PROTECTION` read/write in `EPROCESS`
 - **Process Token:** Copy Process Token to Another Process Token
-- **Process List:** Enum Process list based on 3 Internal Table's
-- **Eprocess Info:** Get Eproc Information from Pid / Eproc Pointer
-- **Driver mapping:** manual PE/IAT/relocation mapping into kernel space
+- **Process List:** Enum Process list based on 3 internal sources (`CidTable`, `ActiveLinks`, `CsrList`)
+- **Eprocess & Thread Info:** Parse `EPROCESS` fields from PID/pointer and enumerate process threads via `ntoskrnl` export offset resolution
+- **Driver mapping:** manual PE/IAT/relocation/cookie mapping into kernel space (with `MmAllocateIndependentPages` + `MmSetPageProtection` on build 22000+)
 - **Callbacks:** enumeration and removal/disabling across notify & object lists
-- **PTE binding:** mapping kernel VAs into user space via PTE/TLB manipulation
-- **Object directory:** recursive NT object namespace traversal and driver/symlink resolution[cite: 5]
+- **PTE binding:** mapping kernel VAs into user space via PTE/TLB manipulation (user-mode PTE view or kernel-side `Invoke-UserPteBinding`)
+- **Object directory & Firmware:** recursive NT object namespace traversal, driver/symlink resolution, and SMBIOS/ACPI physical table decoding
+
+### Process, Token & Protection
 
 | Function | Description |
 |:--|:--|
-| `Enum-Callback` | Enumerates or disables/removes kernel callbacks (`Process`, `Thread`, `ImageLoad`, `Registry`, `ObProcess`, `ObThread`) via PDB RVAs, exports, or `OB_CALLBACK_ENTRY` patching |
+| `Get-ProcessList` | Enumerates processes across internal sources (`CidTable`, `ActiveLinks`, `CsrList` — temporarily elevates caller to `PP WinTcb` to read `csrss.exe` and restores `None` afterward) |
+| `Get-EprocessInfo` | Resolves and parses `EPROCESS` fields from `-ProcessId` or `-EprocessAddress` |
+| `Get-ThreadInfo` | Enumerates threads for a `-ProcessID` by resolving `EPROCESS`/`ETHREAD`/`KTHREAD` offsets from `ntoskrnl` exports (with build fallbacks) and walking `ThreadListHead` |
 | `Find-PsProtectionOffset` | Build-number lookup table for the `PS_PROTECTION` offset in `EPROCESS` (supports 10240 → 26100+) |
-| `Get-EprocessInfo` | Resolves `EPROCESS` information from `-ProcessId` or `-Eprocess` |
-| `Get-ProcessList` | Enumerates processes across internal sources (`CsrList`, `ActiveProcessLinks`, `HandleTable`) |
-| `Get-ProcessProtection` | Read current protection — returns Signer name, Type (None / PPL / PP), raw byte |
-| `Invoke-VARead` | Safe kernel VA reader with bounds check, `NtHandle` cleanup, and optional `Int64` output |
-| `Map-Driver` | Maps an unsigned driver into kernel, based on origional idea from kdmapper.cpp & use modern logic |
-| `Map-KernelAddress` | Remaps a kernel VA into a user-mode `VirtualAlloc` buffer by resolving its PA/PFN, patching the user PTE (`Present \| RW \| User \| NX`), and flushing TLB via `KeFlushSingleTb` |
-| `Parse-DriverFromDevice` | Resolves owning driver name/path from a device body or symlink with `DriverCache` |
-| `Parse-ObjectDirectory` | Walks the NT object directory tree starting at `ObpRootDirectoryObject` with loop detection and `-FilterPath` / `-AsObject` |
+| `Get-ProcessProtection` | Read current protection — returns Signer name, Type (`None` / `PPL` / `PP`), raw byte |
 | `Set-ProcessProtection` | Write new protection — ValidateSet tab-completion for Signer and Type, blocks PID ≤ 4 |
 | `Set-ProcessToken` | Copies process token from `-SourcePid` to `-TargetPid` |
-| `UnMap-KernelAddress` | Restores `OriginalPTE`, flushes TLB via `KeFlushSingleTb`, and frees the user buffer via `VirtualFree` |
+
+### Driver Mapping & Kernel Callbacks
+
+| Function | Description |
+|:--|:--|
+| `Map-Driver` | Maps an unsigned driver into kernel space (PE sections, relocations, `/GS` cookie, IAT, chunked write, `MmSetPageProtection` on 22000+, `DRIVER_OBJECT` creation, `DriverEntry`, and `DO_DEVICE_INITIALIZING` cleanup) |
+| `Enum-Callback` | Enumerates or disables/removes kernel callbacks (`Process`, `Thread`, `ImageLoad`, `Registry`, `ObProcess`, `ObThread`) via PDB RVAs, exports, `-Force`, or `OB_CALLBACK_ENTRY` patching |
+
+### PTE Binding & Memory Readers
+
+| Function | Description |
+|:--|:--|
+| `Invoke-UserPteBinding` | Direct wrapper for PTE bind (`0x222068`) and restore (`0x22206C`) IOCTLs |
+| `Map-KernelAddress` | Remaps a target VA into user space via manual PTE/TLB manipulation (`KeFlushSingleTb`) or single-IOCTL `Invoke-UserPteBinding` (`-Kernel`) |
+| `UnMap-KernelAddress` | Restores `OriginalPTE` (via `Invoke-UserPteBinding -Restore` or manual PTE view remap + `KeFlushSingleTb`) and frees the user buffer |
+| `Invoke-VARead` | Safe kernel VA reader with kernel-VA check, `NtHandle` cleanup, and optional `-AsLong` (`Int64`) output |
+
+### Object Namespace, Modules, Symbols & Firmware
+
+| Function | Description |
+|:--|:--|
+| `Parse-ObjectDirectory` | Walks the NT object directory tree starting at `ObpRootDirectoryObject` with loop detection and `-FilterPath` / `-AsObject` |
+| `Parse-DriverFromDevice` | Resolves owning driver name/path from a device body or symlink with `DriverCache` |
+| `Get-KernelModuleList` | Lists loaded kernel modules (`Name`, `ImageBase`, `ImageEnd`, `ImageSize`, `FullPath`) via `RtlQueryModuleInformation` |
+| `Resolve-VaToModule` | Maps a kernel virtual address to its owning module name using `Get-KernelModuleList` |
+| `Resolve-ExportAddress` | Parses a PE file on disk to resolve an exported function's RVA, file offset, static base, and raw bytes |
+| `Resolve-SymbolRva` | Extracts CodeView (`RSDS`) info from a PE, downloads the PDB from Microsoft's symbol server if missing, and resolves symbol RVAs via `dbghelp.dll` |
+| `Dump-FirmwareTables` | Scans/reads SMBIOS and ACPI tables from physical memory and decodes structured fields using `Fw` structs |
+| `Format-FirmwareTables` | Prints formatted SMBIOS and ACPI summaries and tables from `Dump-FirmwareTables` |
+
+### Handle, IOCTL & Formatting Utilities
+
+| Function | Description |
+|:--|:--|
+| `Get-DriverHandle` | Opens a handle to a driver device object (`\\??` or `\\Device`), optionally creating/starting the kernel service with `-LoadService` |
+| `Assert-KernelHandle` | Throws if the provided KernelHelper handle is `IntPtr.Zero` |
+| `Invoke-DriveCall` | Sends an IOCTL via `DeviceIoControl` (`-Mode 0`) or `NtDeviceIoControlFile` (`-Mode 1`) |
+| `Format-HexView` | Formats a `byte[]` or unmanaged `IntPtr` buffer into `4x`, `8x`, or `16x` hex rows |
 
 **Supported Signers:** `None` · `Authenticode` · `CodeGen` · `Antimalware` · `Lsa` · `Windows` · `WinTcb` · `WinSystem` · `App`
 
