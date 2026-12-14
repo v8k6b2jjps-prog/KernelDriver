@@ -81,6 +81,9 @@ All IOCTLs: `FILE_DEVICE_UNKNOWN` · `METHOD_BUFFERED` · `FILE_ANY_ACCESS`
 
 These helpers don't use a dedicated IOCTL — they compose existing IOCTL wrappers for:
 - **Process protection:** `PS_PROTECTION` read/write in `EPROCESS`
+- **Process Token:** Copy Process Token to Another Process Token
+- **Process List:** Enum Process list based on 3 Internal Table's
+- **Eprocess Info:** Get Eproc Information from Pid / Eproc Pointer
 - **Driver mapping:** manual PE/IAT/relocation mapping into kernel space
 - **Callbacks:** enumeration and removal/disabling across notify & object lists
 - **PTE binding:** mapping kernel VAs into user space via PTE/TLB manipulation
@@ -88,16 +91,19 @@ These helpers don't use a dedicated IOCTL — they compose existing IOCTL wrappe
 
 | Function | Description |
 |:--|:--|
-| `Map-Driver` | Maps an unsigned driver into kernel, based on origional idea from kdmapper.cpp & use modern logic |
-| `Find-PsProtectionOffset` | Build-number lookup table for the `PS_PROTECTION` offset in `EPROCESS` (supports 10240 → 26100+) |
-| `Get-ProcessProtection` | Read current protection — returns Signer name, Type (None / PPL / PP), raw byte |
-| `Set-ProcessProtection` | Write new protection — ValidateSet tab-completion for Signer and Type, blocks PID ≤ 4 |
 | `Enum-Callback` | Enumerates or disables/removes kernel callbacks (`Process`, `Thread`, `ImageLoad`, `Registry`, `ObProcess`, `ObThread`) via PDB RVAs, exports, or `OB_CALLBACK_ENTRY` patching |
-| `Map-KernelAddress` | Remaps a kernel VA into a user-mode `VirtualAlloc` buffer by resolving its PA/PFN, patching the user PTE (`Present \| RW \| User \| NX`), and flushing TLB via `KeFlushSingleTb` |
-| `UnMap-KernelAddress` | Restores `OriginalPTE`, flushes TLB via `KeFlushSingleTb`, and frees the user buffer via `VirtualFree` |
+| `Find-PsProtectionOffset` | Build-number lookup table for the `PS_PROTECTION` offset in `EPROCESS` (supports 10240 → 26100+) |
+| `Get-EprocessInfo` | Resolves `EPROCESS` information from `-ProcessId` or `-Eprocess` |
+| `Get-ProcessList` | Enumerates processes across internal sources (`CsrList`, `ActiveProcessLinks`, `HandleTable`) |
+| `Get-ProcessProtection` | Read current protection — returns Signer name, Type (None / PPL / PP), raw byte |
 | `Invoke-VARead` | Safe kernel VA reader with bounds check, `NtHandle` cleanup, and optional `Int64` output |
+| `Map-Driver` | Maps an unsigned driver into kernel, based on origional idea from kdmapper.cpp & use modern logic |
+| `Map-KernelAddress` | Remaps a kernel VA into a user-mode `VirtualAlloc` buffer by resolving its PA/PFN, patching the user PTE (`Present \| RW \| User \| NX`), and flushing TLB via `KeFlushSingleTb` |
 | `Parse-DriverFromDevice` | Resolves owning driver name/path from a device body or symlink with `DriverCache` |
-| `Parse-ObjectDirectory` | Walks the NT object directory tree starting at `ObpRootDirectoryObject` with loop detection and `-FilterPath` / `-AsObject` |[cite: 4, 5]
+| `Parse-ObjectDirectory` | Walks the NT object directory tree starting at `ObpRootDirectoryObject` with loop detection and `-FilterPath` / `-AsObject` |
+| `Set-ProcessProtection` | Write new protection — ValidateSet tab-completion for Signer and Type, blocks PID ≤ 4 |
+| `Set-ProcessToken` | Copies process token from `-SourcePid` to `-TargetPid` |
+| `UnMap-KernelAddress` | Restores `OriginalPTE`, flushes TLB via `KeFlushSingleTb`, and frees the user buffer via `VirtualFree` |
 
 **Supported Signers:** `None` · `Authenticode` · `CodeGen` · `Antimalware` · `Lsa` · `Windows` · `WinTcb` · `WinSystem` · `App`
 
