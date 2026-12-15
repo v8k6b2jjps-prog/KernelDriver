@@ -89,6 +89,7 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 - **PTE binding:** mapping kernel VAs into user space via PTE/TLB manipulation (user-mode PTE view or kernel-side `Invoke-UserPteBinding`)
 - **Object directory & Firmware:** recursive NT object namespace traversal, driver/symlink resolution, and SMBIOS/ACPI physical table decoding
 - **SSDT hooking:** syscall redirection via SSDT entry patching with PTE remapping, stub validation, and crash recovery
+- **APC injection:** arbitrary kernel function execution in a target thread via KAPC
 
 ### Process, Token & Protection
 
@@ -145,6 +146,12 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 | `Assert-KernelHandle` | Throws if the provided KernelHelper handle is `IntPtr.Zero` |
 | `Invoke-DriveCall` | Sends an IOCTL via `DeviceIoControl` (`-Mode 0`) or `NtDeviceIoControlFile` (`-Mode 1`) |
 | `Format-HexView` | Formats a `byte[]` or unmanaged `IntPtr` buffer into `4x`, `8x`, or `16x` hex rows |
+
+### APC Injection
+
+| Function | Description |
+|:--|:--|
+| Inject-ThreadApc | Calls an arbitrary kernel function (up to 12 args) in a target thread via KAPC injection with independent code/data pages, RX flip, return-value readback, and auto-cleanup. Supports -UserMode |
 
 **Supported Signers:** `None` · `Authenticode` · `CodeGen` · `Antimalware` · `Lsa` · `Windows` · `WinTcb` · `WinSystem` · `App`
 
