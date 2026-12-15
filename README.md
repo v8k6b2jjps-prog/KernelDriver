@@ -88,6 +88,7 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 - **Callbacks:** enumeration and removal/disabling across notify & object lists
 - **PTE binding:** mapping kernel VAs into user space via PTE/TLB manipulation (user-mode PTE view or kernel-side `Invoke-UserPteBinding`)
 - **Object directory & Firmware:** recursive NT object namespace traversal, driver/symlink resolution, and SMBIOS/ACPI physical table decoding
+- **SSDT hooking:** syscall redirection via SSDT entry patching with PTE remapping, stub validation, and crash recovery
 
 ### Process, Token & Protection
 
@@ -116,6 +117,12 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 | `Map-KernelAddress` | Remaps a target VA into user space via manual PTE/TLB manipulation (`KeFlushSingleTb`) or single-IOCTL `Invoke-UserPteBinding` (`-Kernel`) |
 | `UnMap-KernelAddress` | Restores `OriginalPTE` (via `Invoke-UserPteBinding -Restore` or manual PTE view remap + `KeFlushSingleTb`) and frees the user buffer |
 | `Invoke-VARead` | Safe kernel VA reader with kernel-VA check, `NtHandle` cleanup, and optional `-AsLong` (`Int64`) output |
+
+### SSDT Hooking
+
+| Function | Description |
+|:--|:--|
+| `Set-SsdtHook` | Hooks or unhooks a syscall by patching the SSDT entry. Resolves target function via `-Resolve` mode (`Auto` / `Export` / `Symbol`), validates the ntdll syscall stub (`4C 8B D1 B8`), encodes the SSDT offset `(RVA - ServiceTableRVA) << 4 | stackParams`, remaps the entry via `Map-KernelAddress -Kernel`, and writes the new offset. Includes boot-aware crash recovery (`ssdt_recovery.json`). Use `-Remove -Context $ctx` to restore the original entry and unbind the PTE mapping |
 
 ### Object Namespace, Modules, Symbols & Firmware
 
