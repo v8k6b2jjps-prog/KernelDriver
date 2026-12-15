@@ -208,13 +208,13 @@ try {
     $ntBase = [Int64]$ntMod.ImageBase
 
     # self-mapped PTE walk
-    Resolve-VaToPa -Handle $hFile -Va $ntBase #-Log
+    #Resolve-VaToPa -Handle $hFile -Va $ntBase #-Log
     # SuperFetch Reverse walk
-    Resolve-KernelPhysicalAddress -Handle $hFile -TargetVA $ntBase #-Mode Kernel
+    #Resolve-KernelPhysicalAddress -Handle $hFile -TargetVA $ntBase #-Mode Kernel
     # Cr3 Page Table Walk
-    Resolve-PageTableWalk -Handle $hFile -VA64 ([Int64]$ntBase) -ProcessID 4 | select -ExpandProperty PhysicalAddress
+    #Resolve-PageTableWalk -Handle $hFile -VA64 ([Int64]$ntBase) -ProcessID 4 | select -ExpandProperty PhysicalAddress
     # MmGetPhysicalAddress Api
-    Convert-VirtualToPhysicalAddress -Handle $hFile -VirtualAddress $ntBase  | select -ExpandProperty PhysicalAddress
+    #Convert-VirtualToPhysicalAddress -Handle $hFile -VirtualAddress $ntBase  | select -ExpandProperty PhysicalAddress
 
     #Get-ProcessList -Handle $hFile -Source CsrList | select -ExpandProperty Processes
     #Get-EprocessInfo -Handle $hFile -ProcessId $PID
@@ -262,6 +262,21 @@ try {
     #     $callRes = Invoke-KernelFunctionAtVa -Handle $hFile -FunctionVA $funcVA -Args @([Int64]$eProc, 0L)
     #     Write-Host ("  [+] Call VA        : Ret 0x{0:X} | {1}" -f $callRes.ReturnValue, $callRes.Status.NTSTATUS)
     # }
+
+    #$ProcID = Start-Process -FilePath Notepad -WindowStyle Normal -PassThru |
+    #    Select-Object -ExpandProperty Id
+    #$eProc = Get-ProcessEprocess -Handle $hFile -ProcessId $ProcID |
+    #    Select-Object -ExpandProperty EprocessAddress
+    #$ctx = Set-SsdtHook -Handle $hFile `
+    #    -Hook "NtCreateProfile" `
+    #    -FuncName PsTerminateProcess `
+    #    -Resolve Symbol `
+    #    -Index 2
+    #$res = Invoke-UnmanagedMethod -Dll ntdll.dll `
+    #    -Function NtCreateProfile `
+    #    -Values @($eProc, 0L) `
+    #    -Return int64
+    #Set-SsdtHook -Remove -Context $ctx
 }
 finally {
   Release-IntPtr $hFile -Method NtHandle
