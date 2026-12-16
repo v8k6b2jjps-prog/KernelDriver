@@ -3916,6 +3916,322 @@ function UnMap-KernelAddress {
     }
 }
 #endregion
+#region Timer
+function Resolve-KTimerDpcPtr {
+    param(
+        [Parameter(Mandatory)][byte[]]$TimerBytes,
+        [Parameter(Mandatory)][int]$DpcOffset,
+        [Parameter(Mandatory)][Int64]$TimerVA,
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [Parameter(Mandatory)][Int64]$NtBase
+    )
+
+    if ($nLl -eq $script:WaitKeysInitialized) {
+        $script:WaitKeysInitialized = $true
+        [UInt64]$script:CachedWaitAlways = 0L
+        [UInt64]$script:CachedWaitNever  = 0L
+
+        $syms = Resolve-SymbolRva -FunctionName @('KiWaitAlways', 'KiWaitNever')
+        if ($nLl -ne $syms -and $syms['KiWaitAlways'] -gt 0) {
+            $b = Read-KernelSafe -Handle $Handle -VA ($NtBase + $syms['KiWaitAlways']) -Size 8
+            if ($nLl -ne $b) {
+                [byte[]]$waArr = @($b) | ForEach-Object { [byte]$_ }
+                if ($waArr.Length -ge 8) {
+                    $script:CachedWaitAlways = [BitConverter]::ToUInt64($waArr, 0)
+                }
+            }
+        }
+        if ($nLl -ne $syms -and $syms['KiWaitNever'] -gt 0) {
+            $b = Read-KernelSafe -Handle $Handle -VA ($NtBase + $syms['KiWaitNever']) -Size 8
+            if ($nLl -ne $b) {
+                [byte[]]$wnArr = @($b) | ForEach-Object { [byte]$_ }
+                if ($wnArr.Length -ge 8) {
+                    $script:CachedWaitNever = [BitConverter]::ToUInt64($wnArr, 0)
+                }
+            }
+        }
+    }
+
+    $rawSigned = [BitConverter]::ToInt64($TimerBytes, $DpcOffset)
+    $rawU64    = [BitConverter]::ToUInt64([BitConverter]::GetBytes($rawSigned), 0)
+    if ($rawU64 -eq 0L) { return 0L }
+    if ((($rawU64 -shr 47) -band 0x1FFFFL) -eq 0x1FFFFL) { return $rawSigned }
+
+    $timerU64 = [BitConverter]::ToUInt64([BitConverter]::GetBytes($TimerVA), 0)
+    $rot      = [int]($script:CachedWaitNever -band 63L)
+    $s1       = $rawU64 -bxor $script:CachedWaitNever
+    $s2       = if ($rot -eq 0) { $s1 } else { ($s1 -shl $rot) -bor ($s1 -shr (64 - $rot)) }
+    $s3       = $s2 -bxor $timerU64
+    $beBytes  = [BitConverter]::GetBytes($s3)
+    [Array]::Reverse($beBytes)
+    $s4       = [BitConverter]::ToUInt64($beBytes, 0)
+    $decoded  = $s4 -bxor $script:CachedWaitAlways
+
+    return [BitConverter]::ToInt64([BitConverter]::GetBytes($decoded), 0)
+}
+function Inspect-DpcTimerBlock {
+    param(
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [Parameter(Mandatory)][Int64]$DpcVA
+    )
+
+    function Get-U64 {
+        param([byte[]]$Buf, [int]$Off)
+        [byte[]]$s = $Buf[$Off..($Off + 7)]
+        return [BitConverter]::ToUInt64($s, 0)
+    }
+
+    function Get-U32 {
+        param([byte[]]$Buf, [int]$Off)
+        [byte[]]$s = $Buf[$Off..($Off + 3)]
+        return [BitConverter]::ToUInt32($s, 0)
+    }
+
+    $raw = Read-KernelSafe -Handle $Handle -VA $DpcVA -Size 512
+    if ($null -eq $raw) {
+        Write-Warning "Failed to read 512 bytes at 0x$("{0:X16}" -f $DpcVA)."
+        return
+    }
+    [byte[]]$b = @($raw) | ForEach-Object { [byte]$_ }
+
+    $dpcType    = $b[0]
+    $dpcImp     = $b[1]
+    $dpcNum     = $b[2]
+    $defRoutine = Get-U64 $b 0x18
+    $defContext = Get-U64 $b 0x20
+
+    # Paired _KTIMER immediately after 64-byte _KDPC (+0x40)
+    $tDueTime   = Get-U64 $b (0x40 + 0x18)
+    $tFlink     = Get-U64 $b (0x40 + 0x20)
+    $tBlink     = Get-U64 $b (0x40 + 0x28)
+    $tDpcEnc    = Get-U64 $b (0x40 + 0x30)
+    $tPeriod    = Get-U32 $b (0x40 + 0x3C)
+
+    # Check sibling _KDPC at +0x198
+    $sibType    = $b[0x198]
+    $sibNum     = $b[0x19A]
+    $sibContext = Get-U64 $b (0x198 + 0x20)
+
+    [PSCustomObject]@{
+        DpcVA            = "0x{0:X16}" -f ([BitConverter]::ToUInt64([BitConverter]::GetBytes($DpcVA), 0))
+        DpcTypeNumImp    = "0x{0:X2} / {1} / {2}" -f $dpcType, $dpcNum, $dpcImp
+        DeferredRoutine  = "0x{0:X16}" -f $defRoutine
+        DeferredContext  = "0x{0:X16}" -f $defContext
+        TimerDueTime     = "0x{0:X16}" -f $tDueTime
+        TimerPeriodMs    = $tPeriod
+        TimerFlink       = "0x{0:X16}" -f $tFlink
+        TimerBlink       = "0x{0:X16}" -f $tBlink
+        EncodedDpcAt0x70 = "0x{0:X16}" -f $tDpcEnc
+        SiblingAt0x198   = if ($sibType -eq 0x13) { "KDPC (Num={0}, Ctx=0x{1:X})" -f $sibNum, $sibContext } else { "None (0x{0:X2})" -f $sibType }
+    }
+}
+function Enum-KernelTimer {
+    <#
+    .SYNOPSIS
+        Enumerates or cancels per-processor DPC timers from the kernel timer table.
+    .DESCRIPTION
+        Enum-KernelTimer                                   -> list all active DPC timers across all processors
+        Enum-KernelTimer -Cancel -TimerVA <addr>           -> cancel a specific timer via KeCancelTimer
+    .PARAMETER Handle
+        Handle to KernelHelper device.
+    .PARAMETER Cancel
+        Switch to cancel a timer.
+    .PARAMETER TimerVA
+        Virtual address of the KTIMER to cancel (required with -Cancel).
+    .EXAMPLE
+        Enum-KernelTimer -Handle $hDevice
+        Enum-KernelTimer -Handle $hDevice -Cancel -TimerVA 0xFFFFF80012345678
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [IntPtr]$Handle,
+        [switch]$Cancel,
+        [Int64]$TimerVA = 0
+    )
+
+    if ($Cancel -and $TimerVA -eq 0) {
+        Write-Error "Cancel requires -TimerVA <address>."
+        return
+    }
+
+    # --- Constants from PDB ---
+    # KPRCB.TimerTable offset
+    $KPRCB_TimerTable           = 0x3940
+
+    # _KTIMER_TABLE layout (sizeof 16920)
+    # TimerExpiry:  offset 0,     PVOID[64]  = 512 bytes
+    # TimerEntries: offset 512,   _KTIMER_TABLE_ENTRY[256]  (each 64 bytes padded)
+    $KTIMER_TABLE_Entries       = 512
+    $KTIMER_TABLE_ENTRY_Size    = 64     # sizeof from PDB array layout: 16384/256 = 64
+    $KTIMER_TABLE_ENTRY_Count   = 256
+
+    # _KTIMER_TABLE_ENTRY layout
+    # Lock:  offset 0  (UINT64)
+    # Entry: offset 8  (LIST_ENTRY - Flink/Blink, 16 bytes)
+    # Time:  offset 24 (LARGE_INTEGER, 8 bytes)
+    $ENTRY_ListEntry            = 8
+
+    # _KTIMER layout (sizeof 64)
+    # Header:        offset 0  (DISPATCHER_HEADER, 24 bytes)
+    # DueTime:       offset 24 (LARGE_INTEGER)
+    # TimerListEntry: offset 32 (LIST_ENTRY)
+    # Dpc:           offset 48 (KDPC*)
+    # Processor:     offset 56 (USHORT)
+    # TimerType:     offset 58 (USHORT)
+    # Period:        offset 60 (LONG)
+    $KTIMER_DueTime             = 24
+    $KTIMER_TimerListEntry      = 32
+    $KTIMER_Dpc                 = 48
+    $KTIMER_Processor           = 56
+    $KTIMER_TimerType           = 58
+    $KTIMER_Period              = 60
+
+    # _KDPC layout (sizeof 64)
+    # DeferredRoutine: offset 24
+    # DeferredContext: offset 32
+    $KDPC_DeferredRoutine       = 24
+    $KDPC_DeferredContext       = 32
+
+    # --- Get ntoskrnl base ---
+    $ntInfo = Get-KernelModuleInfo -Handle $Handle -ModuleName "ntoskrnl.exe"
+    $ntBase = $ntInfo.ImageBase
+
+    # --- Build Module list for VA->Module resolution ---
+    $ModuleList = Get-KernelModuleList -Handle $Handle
+
+    # --- Cancel mode ---
+    if ($Cancel) {
+        # Resolve KeCancelTimer via PDB symbol
+        $keCancelRva = Resolve-SymbolRva -FunctionName KeCancelTimer
+        if ($nLl -eq $keCancelRva -or $keCancelRva -le 0) {
+            Write-Error "PDB symbol 'KeCancelTimer' not found."
+            return
+        }
+        $keCancelVA = $ntBase + $keCancelRva
+
+        Write-Host "[*] Calling KeCancelTimer(0x$("{0:X}" -f $TimerVA))..." -ForegroundColor Yellow
+        $resLt = Invoke-KernelFunctionAtVa -Handle $Handle -FunctionVA $keCancelVA -Args @($TimerVA)
+        if ($resLt.Status -eq 0) {
+            $cancelled = if ($resLt.ReturnValue -ne 0) { "was active (now cancelled)" } else { "was not active" }
+            Write-Host "[+] KeCancelTimer returned: timer $cancelled" -ForegroundColor Green
+        } else {
+            Write-Error "KeCancelTimer call failed with status 0x$("{0:X}" -f $resLt.Status)"
+        }
+        return
+    }
+
+    # --- Enumerate mode ---
+
+    # Resolve both symbols in one call via PDB
+    $symbols = Resolve-SymbolRva -FunctionName @('KiProcessorBlock','KeNumberProcessors')
+    if ($nLl -eq $symbols -or $nLl -eq $symbols['KiProcessorBlock'] -or $nLl -eq $symbols['KeNumberProcessors']) {
+        Write-Error "PDB symbol resolution failed for KiProcessorBlock / KeNumberProcessors."
+        return
+    }
+    $kiProcBlockVA = $ntBase + $symbols['KiProcessorBlock']
+    $keNumProcVA   = $ntBase + $symbols['KeNumberProcessors']
+
+    # Read processor count (KeNumberProcessors is a CCHAR / byte)
+    $numProcBytes = Read-KernelSafe -Handle $Handle -VA $keNumProcVA -Size 4
+    if ($nLl -eq $numProcBytes) {
+        Write-Error "Failed to read KeNumberProcessors."
+        return
+    }
+    $numProcessors = [int]$numProcBytes[0]
+    if ($numProcessors -le 0 -or $numProcessors -gt 256) {
+        Write-Error "Invalid processor count: $numProcessors"
+        return
+    }
+
+    Write-Host "[*] Enumerating DPC timers across $numProcessors processor(s)..." -ForegroundColor Cyan
+
+    $resLts = @()
+    $totalTimers = 0
+
+    for ($proc = 0; $proc -lt $numProcessors; $proc++) {
+        $kprcbVA = Read-KernelInt64Safe -Handle $Handle -VA ($kiProcBlockVA + $proc * 8)
+        if ($kprcbVA -eq 0) { continue }
+
+        $timerTableVA = $kprcbVA + $KPRCB_TimerTable
+
+        # Walk 256 timer table entries (buckets)
+        for ($bucket = 0; $bucket -lt $KTIMER_TABLE_ENTRY_Count; $bucket++) {
+            $entryVA = $timerTableVA + $KTIMER_TABLE_Entries + ($bucket * $KTIMER_TABLE_ENTRY_Size)
+
+            # Read the LIST_ENTRY (Flink, Blink) at entryVA + $ENTRY_ListEntry
+            $listHeadVA = $entryVA + $ENTRY_ListEntry
+            # Read Flink pointer directly
+            $flink = Read-KernelInt64Safe -Handle $Handle -VA $listHeadVA
+
+            # Empty bucket: Flink points back to itself
+            if ($flink -eq $listHeadVA -or $flink -eq 0) { continue }
+
+            # Walk the doubly-linked list
+            $currentLink = $flink
+            $safetyLimit = 512  # prevent infinite loops on corrupt lists
+
+            while ($currentLink -ne $listHeadVA -and $currentLink -ne 0 -and $safetyLimit -gt 0) {
+                $safetyLimit--
+
+                # currentLink points to KTIMER.TimerListEntry
+                # KTIMER base = currentLink - $KTIMER_TimerListEntry
+                $timerVA = $currentLink - $KTIMER_TimerListEntry
+
+                # Read the fLl KTIMER struct (64 bytes)
+                $timerBytes = Read-KernelSafe -Handle $Handle -VA $timerVA -Size 64
+                if ($nLl -eq $timerBytes) { break }
+
+                # Extract KTIMER fields
+                $dueTime     = [BitConverter]::ToInt64($timerBytes, $KTIMER_DueTime)
+
+                $dpcPtr      = Resolve-KTimerDpcPtr -TimerBytes $timerBytes -DpcOffset $KTIMER_Dpc -TimerVA $timerVA -Handle $Handle -NtBase $ntBase
+                $processor   = [BitConverter]::ToUInt16($timerBytes, $KTIMER_Processor)
+                $timerType   = [BitConverter]::ToUInt16($timerBytes, $KTIMER_TimerType)
+                $period      = [BitConverter]::ToUInt32($timerBytes, $KTIMER_Period)
+
+                # Follow the next link (Flink of TimerListEntry)
+                $nextLink    = [BitConverter]::ToInt64($timerBytes, $KTIMER_TimerListEntry)
+
+                # Resolve DPC info
+                $deferredRoutine = 0L
+                $deferredContext = 0L
+                $dpcModuleName   = "No DPC"
+
+                if ($dpcPtr -ne 0) {
+                    $dpcBytes = Read-KernelSafe -Handle $Handle -VA $dpcPtr -Size 64
+                    if ($nLl -ne $dpcBytes) {
+                        $deferredRoutine = [BitConverter]::ToInt64($dpcBytes, $KDPC_DeferredRoutine)
+                        $deferredContext = [BitConverter]::ToInt64($dpcBytes, $KDPC_DeferredContext)
+                        $dpcModuleName   = Resolve-VaToModule -VA $deferredRoutine -Modules $ModuleList
+                    } else {
+                        $dpcModuleName = "read-failed"
+                    }
+                }
+
+                $totalTimers++
+                $resLts += [PSCustomObject]@{
+                    Processor       = $proc
+                    Bucket          = $bucket
+                    TimerVA         = "0x{0:X}" -f $timerVA
+                    DpcVA           = "0x{0:X}" -f $dpcPtr
+                    DeferredRoutine = "0x{0:X}" -f $deferredRoutine
+                    Module          = $dpcModuleName
+                    Period          = $period
+                    DueTime         = "0x{0:X}" -f $dueTime
+                    TimerType       = $timerType
+                    DeferredContext = "0x{0:X}" -f $deferredContext
+                }
+
+                $currentLink = $nextLink
+            }
+        }
+    }
+
+    Write-Host "[+] Found $totalTimers active DPC timer(s) across $numProcessors processor(s)." -ForegroundColor Green
+    return $resLts
+}
+#endregion
 #region SSDT
 Function Set-SsdtHook {
     param (
@@ -6868,6 +7184,9 @@ try {
 
     # Read Firmware tables
     #Format-FirmwareTables -Handle $hFile
+    
+    # Enum kernel timers
+    #Enum-KernelTimer -Handle $hFile | ? Module -NE 'No DPC' | Sort -Property Module -Descending | Format-Table -AutoSize
     
     # Enum Callbacks
     #Enum-Callback -Handle $hFile -Type Process

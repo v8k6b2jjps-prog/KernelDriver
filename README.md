@@ -90,6 +90,7 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 - **Object directory & Firmware:** recursive NT object namespace traversal, driver/symlink resolution, and SMBIOS/ACPI physical table decoding
 - **SSDT hooking:** syscall redirection via SSDT entry patching with PTE remapping, stub validation, and crash recovery
 - **APC injection:** arbitrary kernel function execution in a target thread via KAPC
+- **Kernel Timers:** enumeration and cancellation of per-processor DPC timers with DeferredRoutine → module resolution
 
 ### Process, Token & Protection
 
@@ -153,6 +154,14 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 |:--|:--|
 | Inject-ThreadApc | Calls an arbitrary kernel function (up to 12 args) in a target thread via KAPC injection with independent code/data pages, RX flip, return-value readback, and auto-cleanup. Supports -UserMode |
 
+### Kernel Timers
+
+| Function | Description |
+|:--|:--|
+| `Enum-KernelTimer` | Enumerates or cancels per-processor DPC timers from the kernel timer table, resolving each `DeferredRoutine` to its owning module |
+| `Resolve-KTimerDpcPtr` | (Internal) Decodes the XOR + rotate-encrypted DPC pointer stored in `KTIMER.Dpc` using `KiWaitAlways` / `KiWaitNever` global keys |
+| `Inspect-DpcTimerBlock` | (Internal) Reads a raw 512-byte `KDPC` + paired `KTIMER` block and returns parsed fields (`DeferredRoutine`, `DeferredContext`, `DueTime`, `Period`, sibling DPC at `+0x198`) |
+
 **Supported Signers:** `None` · `Authenticode` · `CodeGen` · `Antimalware` · `Lsa` · `Windows` · `WinTcb` · `WinSystem` · `App`
 
 **Offset table:**
@@ -213,7 +222,10 @@ try {
 
     # Read Firmware tables
     #Format-FirmwareTables -Handle $hFile
-    
+
+    # Enum kernel timers
+    #Enum-KernelTimer -Handle $hFile | ? Module -NE 'No DPC' | Sort -Property Module -Descending | Format-Table -AutoSize
+        
     # Enum Callbacks
     #Enum-Callback -Handle $hFile -Type Process
 
