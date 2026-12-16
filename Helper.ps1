@@ -1077,8 +1077,9 @@ function Resolve-SymbolRva {
         foreach ($name in $FunctionName) {
             $matched = $KHNtApi::SymFromName($hPseudo, $name, $pSymbolInfo)
             if ($matched) {
-                $addr = [Marshal]::ReadInt64($pSymbolInfo, 56)   # Address offset
-                $results[$name] = [int64]($addr - $ImageBase)
+                $raw  = [Marshal]::ReadInt64($pSymbolInfo, 56)
+                $addr = [BitConverter]::ToUInt64([BitConverter]::GetBytes($raw), 0)
+                $results[$name] = [int64]($addr - [uint64]$ImageBase)
             } else {
                 Write-Warning "Symbol not found: $name"
                 $results[$name] = $null
@@ -4556,6 +4557,450 @@ Function Set-SsdtHook {
         Hooked       = $true
     }
 }
+function Get-SyscallMap {
+    <#
+    .SYNOPSIS
+        Builds a hashtable mapping syscall index - Nt* function name.
+    .DESCRIPTION
+        Reads ntdll.dll (or win32u.dll with -Shadow) from disk using the same
+        PE parsing approach as Resolve-ExportAddress. Enumerates all Nt* exports,
+        reads the stub bytes at each function RVA, validates the syscall pattern
+        (4C 8B D1 B8), and extracts the syscall number.
+
+        Returns @{ [int]SyscallIndex = [string]FunctionName }
+    .PARAMETER Shadow
+        Parse win32u.dll instead of ntdll.dll (for Shadow SSDT names).
+        Shadow syscall numbers encode as 0x1xxx — the table index is (number & 0xFFF).
+    .EXAMPLE
+        $map = Get-SyscallMap
+        $map[0]   # - 'NtAccessCheck'
+    .EXAMPLE
+        $shadowMap = Get-SyscallMap -Shadow
+        $shadowMap[0]   # - 'NtUserGetThreadState'
+    #>
+    [CmdletBinding()]
+    param(
+        [switch]$Shadow
+    )
+
+    $DllName = if ($Shadow) { 'win32u.dll' } else { 'ntdll.dll' }
+    $DllPath = Join-Path $env:windir "System32\$DllName"
+
+    if (-not (Test-Path $DllPath)) {
+        Write-Warning "$DllPath not found."
+        return @{}
+    }
+
+    # --- Read PE from disk (same approach as Resolve-ExportAddress) ---
+    $FileByteArray = [System.IO.File]::ReadAllBytes($DllPath)
+    $PinHandle = [GCHandle]::Alloc($FileByteArray, 'Pinned')
+    $PEBase    = $PinHandle.AddrOfPinnedObject()
+
+    function Convert-RVAToFileOffset([int]$Rva, [PSObject[]]$SectionHeaders) {
+        foreach ($Section in $SectionHeaders) {
+            if ($Rva -ge $Section.VirtualAddress -and $Rva -lt ($Section.VirtualAddress + $Section.VirtualSize)) {
+                return $Rva - $Section.VirtualAddress + $Section.PointerToRawData
+            }
+        }
+        return $Rva
+    }
+
+    try {
+        $DosHeader = [Marshal]::PtrToStructure($PEBase, [Type][PE+_IMAGE_DOS_HEADER])
+        $PtrNtHdr  = [IntPtr]($PEBase.ToInt64() + $DosHeader.e_lfanew)
+
+        $NtHeader32   = [Marshal]::PtrToStructure($PtrNtHdr, [Type][PE+_IMAGE_NT_HEADERS32])
+        $Architecture = $NtHeader32.FileHeader.Machine.ToString()
+
+        $NtHdrType = if ($Architecture -eq 'AMD64') { [PE+_IMAGE_NT_HEADERS64] }
+                     elseif ($Architecture -eq 'I386') { [PE+_IMAGE_NT_HEADERS32] }
+                     else { Write-Warning "Unsupported arch: $Architecture"; return @{} }
+
+        $NtHeader    = [Marshal]::PtrToStructure($PtrNtHdr, [Type]$NtHdrType)
+        $NumSections = $NtHeader.FileHeader.NumberOfSections
+
+        $PtrSection = [IntPtr]($PtrNtHdr.ToInt64() + [Marshal]::SizeOf([Type]$NtHdrType))
+        $Sections   = New-Object PSObject[]($NumSections)
+        for ($s = 0; $s -lt $NumSections; $s++) {
+            $Sections[$s] = [Marshal]::PtrToStructure(
+                [IntPtr]($PtrSection.ToInt64() + ($s * [Marshal]::SizeOf([Type][PE+_IMAGE_SECTION_HEADER]))),
+                [Type][PE+_IMAGE_SECTION_HEADER]
+            )
+        }
+
+        $ExportDirRVA  = $NtHeader.OptionalHeader.DataDirectory[0].VirtualAddress
+        $ExportDirSize = $NtHeader.OptionalHeader.DataDirectory[0].Size
+
+        if ($ExportDirRVA -eq 0) {
+            Write-Warning "$DllName has no export directory."
+            return @{}
+        }
+
+        $ExportDirOffset = Convert-RVAToFileOffset -Rva $ExportDirRVA -SectionHeaders $Sections
+        $ExportDir = [Marshal]::PtrToStructure(
+            [IntPtr]($PEBase.ToInt64() + $ExportDirOffset),
+            [Type][PE+_IMAGE_EXPORT_DIRECTORY]
+        )
+
+        $NamesOffset    = Convert-RVAToFileOffset -Rva $ExportDir.AddressOfNames        -SectionHeaders $Sections
+        $OrdinalsOffset = Convert-RVAToFileOffset -Rva $ExportDir.AddressOfNameOrdinals -SectionHeaders $Sections
+        $FuncsOffset    = Convert-RVAToFileOffset -Rva $ExportDir.AddressOfFunctions    -SectionHeaders $Sections
+
+        $map = @{}
+
+        for ($i = 0; $i -lt $ExportDir.NumberOfNames; $i++) {
+
+            $nameRVA    = [Marshal]::ReadInt32([IntPtr]($PEBase.ToInt64() + $NamesOffset + ($i * 4)))
+            $nameOffset = Convert-RVAToFileOffset -Rva $nameRVA -SectionHeaders $Sections
+            $name       = [Marshal]::PtrToStringAnsi([IntPtr]($PEBase.ToInt64() + $nameOffset))
+
+            # Only Nt* exports (skip Zw* duplicates from ntdll)
+            if ($name -notlike 'Nt*') { continue }
+
+            # Resolve function RVA via ordinal
+            $ordinal = [Marshal]::ReadInt16([IntPtr]($PEBase.ToInt64() + $OrdinalsOffset + ($i * 2)))
+            $funcRVA = [Marshal]::ReadInt32([IntPtr]($PEBase.ToInt64() + $FuncsOffset + ($ordinal * 4)))
+
+            # Skip forwarded exports
+            if ($funcRVA -ge $ExportDirRVA -and $funcRVA -lt ($ExportDirRVA + $ExportDirSize)) { continue }
+
+            # Read stub bytes from the file byte array
+            $off = Convert-RVAToFileOffset -Rva $funcRVA -SectionHeaders $Sections
+            if (($off + 8) -ge $FileByteArray.Length) { continue }
+
+            # Validate syscall stub:  4C 8B D1 B8 xx xx xx xx
+            #   mov r10, rcx  |  mov eax, <syscall_number>
+            if ($FileByteArray[$off]     -ne 0x4C -or
+                $FileByteArray[$off + 1] -ne 0x8B -or
+                $FileByteArray[$off + 2] -ne 0xD1 -or
+                $FileByteArray[$off + 3] -ne 0xB8) { continue }
+
+            # Extract syscall number (DWORD at stub offset +4)
+            $syscallNum = [BitConverter]::ToInt32($FileByteArray, $off + 4)
+
+            # Shadow syscalls are 0x1xxx — the table index is the lower 12 bits
+            $index = if ($Shadow) { $syscallNum -band 0xFFF } else { $syscallNum }
+
+            $map[$index] = $name
+        }
+
+        Write-Verbose ("{0}: {1} Nt* syscall stubs mapped" -f $DllName, $map.Count)
+        return $map
+    }
+    finally {
+        $PinHandle.Free()
+    }
+}
+function Enum-SsdtTable {
+    <#
+    .SYNOPSIS
+        Enumerates the SSDT (System Service Descriptor Table) — ntoskrnl service table.
+    .DESCRIPTION
+        Resolves KeServiceDescriptorTable via PDB symbol, walks all entries,
+        decodes each (relative offset >> 4 for function RVA, low 4 bits = stack param count),
+        resolves each function VA to its owning kernel module, and flags entries
+        pointing outside ntoskrnl.exe (potential hooks).
+    .PARAMETER Handle
+        Open driver handle from Get-DriverHandle.
+    .PARAMETER MaxEntries
+        Maximum number of entries to walk. Default 512 (Windows typically has ~470).
+    .PARAMETER HooksOnly
+        Only return entries that point outside ntoskrnl.exe.
+    .EXAMPLE
+        Enum-SsdtTable -Handle $handle
+        Enum-SsdtTable -Handle $handle -HooksOnly
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [int]$MaxEntries = 512,
+        [switch]$HooksOnly
+    )
+
+    Assert-KernelHandle $Handle
+
+    # --- Resolve ntoskrnl base ---
+    $ntInfo     = Get-KernelModuleInfo -Handle $Handle -ModuleName 'ntoskrnl.exe'
+    $KernelBase = [Int64]$ntInfo.ImageBase
+
+    if ($KernelBase -eq 0) {
+        throw "Failed to retrieve ntoskrnl base address."
+    }
+
+    # --- Resolve KeServiceDescriptorTable via PDB ---
+    $TableRVA = Resolve-SymbolRva -FunctionName KeServiceDescriptorTable
+    if ($null -eq $TableRVA -or $TableRVA -le 0) {
+        throw "PDB symbol 'KeServiceDescriptorTable' not found."
+    }
+
+    # --- Read the ServiceTable base pointer (first QWORD of the descriptor) ---
+    $ServiceBase = Read-KernelInt64Safe -Handle $Handle -VA ($KernelBase + $TableRVA)
+    if ($ServiceBase -eq 0) {
+        throw "Failed to read ServiceTable base from KeServiceDescriptorTable."
+    }
+
+    # --- Read the entry count (DWORD at offset +0x10 in the descriptor) ---
+    # Descriptor layout: [QWORD ServiceTable] [QWORD CounterTable] [DWORD NumberOfServices] [QWORD ArgumentTable]
+    # Offset +0x10 = NumberOfServices
+    $countBytes = Read-KernelSafe -Handle $Handle -VA ($KernelBase + $TableRVA + 0x10) -Size 4
+    $EntryCount = if ($null -ne $countBytes) {
+        [BitConverter]::ToInt32($countBytes, 0)
+    } else { $MaxEntries }
+
+    $EntryCount = [Math]::Min($EntryCount, $MaxEntries)
+
+    Write-Verbose ("SSDT Base: 0x{0:X16}  Entries: {1}" -f $ServiceBase, $EntryCount)
+
+    # --- Build module list for VA->module resolution ---
+    $moduleList = Get-KernelModuleList -Handle $Handle
+
+    # --- Read all entries in one block (each entry = 4 bytes) ---
+    $blockSize  = $EntryCount * 4
+    $blockBytes = Read-KernelSafe -Handle $Handle -VA $ServiceBase -Size $blockSize
+
+    if ($null -eq $blockBytes) {
+        throw "Failed to read SSDT entries at 0x$("{0:X}" -f $ServiceBase)"
+    }
+
+    $results = [System.Collections.Generic.List[PSCustomObject]]::new($EntryCount)
+
+    for ($i = 0; $i -lt $EntryCount; $i++) {
+        $encoded = [BitConverter]::ToInt32($blockBytes, $i * 4)
+
+        # Decode: upper 28 bits = signed relative offset, low 4 bits = stack param count
+        $relOffset   = $encoded -shr 4
+        $stackParams = $encoded -band 0xF
+
+        # Absolute VA = ServiceBase + relOffset
+        $funcVA  = $ServiceBase + $relOffset
+        $modName = Resolve-VaToModule -VA $funcVA -Modules $moduleList
+
+        $isHooked = ($modName -ne 'ntoskrnl.exe')
+
+        if ($HooksOnly -and -not $isHooked) { continue }
+
+        $results.Add([PSCustomObject]@{
+            Index       = $i
+            FunctionVA  = "0x{0:X16}" -f $funcVA
+            Offset      = "0x{0:X}" -f $relOffset
+            StackParams = $stackParams
+            Module      = $modName
+            Hooked      = $isHooked
+        })
+    }
+
+    return $results
+}
+function Enum-ShadowSsdtTable {
+    <#
+    .SYNOPSIS
+        Enumerates the Shadow SSDT (win32k service table).
+    .DESCRIPTION
+        Resolves KeServiceDescriptorTableShadow via PDB symbol, reads Descriptor 1
+        (the Shadow/win32k table), walks all entries, decodes each using the same
+        encoding as the main SSDT, and flags entries pointing outside win32k*.sys.
+    .PARAMETER Handle
+        Open driver handle from Get-DriverHandle.
+    .PARAMETER MaxEntries
+        Maximum number of entries to walk. Default 768 (Shadow SSDT is typically larger).
+    .PARAMETER HooksOnly
+        Only return entries that point outside win32k*.sys.
+    .EXAMPLE
+        Enum-ShadowSsdtTable -Handle $handle
+        Enum-ShadowSsdtTable -Handle $handle -HooksOnly
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [int]$MaxEntries = 768,
+        [switch]$HooksOnly
+    )
+
+    Assert-KernelHandle $Handle
+
+    # --- Resolve ntoskrnl base ---
+    $ntInfo     = Get-KernelModuleInfo -Handle $Handle -ModuleName 'ntoskrnl.exe'
+    $KernelBase = [Int64]$ntInfo.ImageBase
+
+    if ($KernelBase -eq 0) {
+        throw "Failed to retrieve ntoskrnl base address."
+    }
+
+    # --- Resolve KeServiceDescriptorTableShadow via PDB ---
+    $RVA = Resolve-SymbolRva -FunctionName KeServiceDescriptorTableShadow
+    if ($null -eq $RVA -or $RVA -le 0) {
+        throw "PDB symbol 'KeServiceDescriptorTableShadow' not found."
+    }
+
+    $TableAddress = $KernelBase + $RVA
+
+    # --- Descriptor 1 = Shadow Table (win32k) ---
+    # Each descriptor is 0x20 bytes (32 decimal)
+    # Descriptor 0 = System Service Table (ntoskrnl) @ offset 0x00
+    # Descriptor 1 = Shadow Table (win32k)            @ offset 0x20
+    $ShadowDescriptor = $TableAddress + 0x20
+
+    # --- Read Shadow table base pointer ---
+    $ShadowTableBase = Read-KernelInt64Safe -Handle $Handle -VA $ShadowDescriptor
+    if ($ShadowTableBase -eq 0) {
+        throw "Shadow SSDT base is NULL — win32k may not be mapped (need a GUI session / csrss context)."
+    }
+
+    # --- Read entry count (offset +0x10 within the descriptor) ---
+    $countBytes = Read-KernelSafe -Handle $Handle -VA ($ShadowDescriptor + 0x10) -Size 4
+    $EntryCount = if ($null -ne $countBytes) {
+        [BitConverter]::ToInt32($countBytes, 0)
+    } else { $MaxEntries }
+
+    $EntryCount = [Math]::Min($EntryCount, $MaxEntries)
+
+    Write-Verbose ("Shadow SSDT Base: 0x{0:X16}  Entries: {1}" -f $ShadowTableBase, $EntryCount)
+
+    # --- Build module list for VA->module resolution ---
+    $moduleList = Get-KernelModuleList -Handle $Handle
+
+    # --- Read all entries in one block ---
+    $blockSize  = $EntryCount * 4
+    $blockBytes = Read-KernelSafe -Handle $Handle -VA $ShadowTableBase -Size $blockSize
+
+    if ($null -eq $blockBytes) {
+        throw "Failed to read Shadow SSDT entries at 0x$("{0:X}" -f $ShadowTableBase)"
+    }
+
+    $results = [System.Collections.Generic.List[PSCustomObject]]::new($EntryCount)
+
+    for ($i = 0; $i -lt $EntryCount; $i++) {
+        $encoded = [BitConverter]::ToInt32($blockBytes, $i * 4)
+
+        # Decode: upper 28 bits = signed relative offset, low 4 bits = stack param count
+        $relOffset   = $encoded -shr 4
+        $stackParams = $encoded -band 0xF
+
+        # Absolute VA = ShadowTableBase + relOffset
+        $funcVA  = $ShadowTableBase + $relOffset
+        $modName = Resolve-VaToModule -VA $funcVA -Modules $moduleList
+
+        # Shadow SSDT entries normally point to win32k.sys, win32kfull.sys, or win32kbase.sys
+        $isHooked = ($modName -notlike 'win32k*')
+
+        if ($HooksOnly -and -not $isHooked) { continue }
+
+        $results.Add([PSCustomObject]@{
+            Index       = $i
+            FunctionVA  = "0x{0:X16}" -f $funcVA
+            Offset      = "0x{0:X}" -f $relOffset
+            StackParams = $stackParams
+            Module      = $modName
+            Hooked      = $isHooked
+        })
+    }
+
+    return $results
+}
+function Resolve-SsdtTable {
+    <#
+    .SYNOPSIS
+        One-call SSDT / Shadow SSDT enumeration with function names resolved.
+    .DESCRIPTION
+        Wraps Get-SyscallMap + Enum-SsdtTable / Enum-ShadowSsdtTable + name merge.
+        RVA and Sub are resolved per-module from the PE file on disk.
+    .PARAMETER Handle
+        Open driver handle from Get-DriverHandle.
+    .PARAMETER Table
+        Which table to enumerate: 'SSDT' (default) or 'Shadow'.
+    .PARAMETER HooksOnly
+        Only return hooked entries.
+    .EXAMPLE
+        Resolve-SsdtTable -Handle $hFile
+    .EXAMPLE
+        Resolve-SsdtTable -Handle $hFile -Table Shadow
+    .EXAMPLE
+        Resolve-SsdtTable -Handle $hFile -HooksOnly
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [ValidateSet('SSDT','Shadow')][string]$Table = 'SSDT',
+        [switch]$HooksOnly
+    )
+
+    $isShadow = ($Table -eq 'Shadow')
+
+    # Build name map from disk
+    $map = Get-SyscallMap -Shadow:$isShadow
+
+    # Enumerate kernel table
+    $entries = if ($isShadow) {
+        Enum-ShadowSsdtTable -Handle $Handle -HooksOnly:$HooksOnly
+    } else {
+        Enum-SsdtTable -Handle $Handle -HooksOnly:$HooksOnly
+    }
+
+    # Cache: module name - { RuntimeBase, PEImageBase }
+    $modCache = @{}
+
+    foreach ($e in $entries) {
+        $mod = $e.Module
+
+        if (-not $modCache.ContainsKey($mod)) {
+            # Runtime base from kernel module list
+            $modInfo     = Get-KernelModuleInfo -Handle $Handle -ModuleName $mod
+            $runtimeBase = [Int64]$modInfo.ImageBase
+
+            # PE ImageBase from file on disk
+            $modPath = Join-Path $env:windir "System32\drivers\$mod"
+            if (-not (Test-Path $modPath)) {
+                $modPath = Join-Path $env:windir "System32\$mod"
+            }
+
+            $peImageBase = [Int64]0x140000000  # fallback
+            if (Test-Path $modPath) {
+                $bytes  = [System.IO.File]::ReadAllBytes($modPath)
+                $pin    = [GCHandle]::Alloc($bytes, 'Pinned')
+                try {
+                    $base   = $pin.AddrOfPinnedObject()
+                    $dos    = [Marshal]::PtrToStructure($base, [Type][PE+_IMAGE_DOS_HEADER])
+                    $pNt    = [IntPtr]($base.ToInt64() + $dos.e_lfanew)
+                    $nt32   = [Marshal]::PtrToStructure($pNt, [Type][PE+_IMAGE_NT_HEADERS32])
+                    if ($nt32.FileHeader.Machine.ToString() -eq 'AMD64') {
+                        $nt64 = [Marshal]::PtrToStructure($pNt, [Type][PE+_IMAGE_NT_HEADERS64])
+                        $peImageBase = [BitConverter]::ToInt64([BitConverter]::GetBytes([UInt64]$nt64.OptionalHeader.ImageBase), 0)
+                    } else {
+                        $peImageBase = [Int64]$nt32.OptionalHeader.ImageBase
+                    }
+                } finally { $pin.Free() }
+            }
+
+            $modCache[$mod] = @{ RuntimeBase = $runtimeBase; PEBase = $peImageBase }
+        }
+
+        $mc  = $modCache[$mod]
+        $rva = [Int64]$e.FunctionVA - $mc.RuntimeBase
+
+        $name = if ($map.ContainsKey([int]$e.Index)) { $map[[int]$e.Index] }
+                else { 'Sub_{0:X}' -f ($peImageBase + $rva) }
+        $pdb = try {
+          if ($name.StartsWith('Sub_')) {
+            throw
+          }
+          '0x{0:X}' -f (Resolve-SymbolRva -BinaryPath "C:\Windows\System32\$mod" -FunctionName $name)
+        } catch { '' }
+
+        [PSCustomObject][Ordered]@{
+            Index       = $e.Index
+            RVA         = '0x{0:X}' -f $rva
+            PDB         = $pdb
+            FunctionVA  = $e.FunctionVA
+            FileOffset  = $e.Offset
+            StackParams = $e.StackParams
+            Module      = $mod
+            Hooked      = $e.Hooked
+            Name        = $name
+            Base        = '0x{0:X}' -f $peImageBase
+            Sub         = '{0:X}' -f ($mc.PEBase + $rva)
+        }
+    }
+}
 #endregion
 #region Read & Write
 # IOCTL_READ_AND_ALLOC_VA (0x801 -> 0x222004) | Size: 24 bytes
@@ -7299,6 +7744,9 @@ try {
 
     $ntMod  = Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe'
     $ntBase = [Int64]$ntMod.ImageBase
+
+    Resolve-SsdtTable -Handle $hFile -Table SSDT |
+        Format-Table -Property Index,RVA,PDB,FunctionVA,StackParams,Module,Name,Base,Sub -AutoSize
 
     # Terminate test Notepad process via PsTerminateProcess
     <#

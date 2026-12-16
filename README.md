@@ -88,7 +88,7 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 - **Callbacks:** enumeration and removal/disabling across notify & object lists
 - **PTE binding:** mapping kernel VAs into user space via PTE/TLB manipulation (user-mode PTE view or kernel-side `Invoke-UserPteBinding`)
 - **Object directory & Firmware:** recursive NT object namespace traversal, driver/symlink resolution, and SMBIOS/ACPI physical table decoding
-- **SSDT hooking:** syscall redirection via SSDT entry patching with PTE remapping, stub validation, and crash recovery
+- **SSDT & Shadow SSDT:** Syscall redirection via SSDT entry patching with PTE remapping, stub validation, and crash recovery (`Set-SsdtHook`), plus main/shadow table enumeration.
 - **APC injection:** arbitrary kernel function execution in a target thread via KAPC
 - **Kernel Timers:** enumeration and cancellation of per-processor DPC timers with DeferredRoutine → module resolution
 - **Nt Call:** dynamic LdrGetDllHandle / LdrGetProcedureAddress or symbol RVA resolution with StdCall delegate invocation (Invoke-NtCall) and typed integer returns.
@@ -121,11 +121,15 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 | `UnMap-KernelAddress` | Restores `OriginalPTE` (via `Invoke-UserPteBinding -Restore` or manual PTE view remap + `KeFlushSingleTb`) and frees the user buffer |
 | `Invoke-VARead` | Safe kernel VA reader with kernel-VA check, `NtHandle` cleanup, and optional `-AsLong` (`Int64`) output |
 
-### SSDT Hooking
+### SSDT & Shadow SSDT
 
 | Function | Description |
 |:--|:--|
-| `Set-SsdtHook` | Hooks or unhooks a syscall by patching the SSDT entry. Resolves target function via `-Resolve` mode (`Auto` / `Export` / `Symbol`), validates the ntdll syscall stub (`4C 8B D1 B8`), encodes the SSDT offset `(RVA - ServiceTableRVA) << 4 | stackParams`, remaps the entry via `Map-KernelAddress -Kernel`, and writes the new offset. Includes boot-aware crash recovery (`ssdt_recovery.json`). Use `-Remove -Context $ctx` to restore the original entry and unbind the PTE mapping |
+| `Set-SsdtHook` | Patches or restores (`-Remove -Context $ctx`) an SSDT entry via `Map-KernelAddress -Kernel` after validating `4C 8B D1 B8`, resolving target RVA (`-Resolve`), encoding `((RVA - ServiceTableRVA) << 4) | stackParams`, and tracking crash recovery in `ssdt_recovery.json` |
+| `Get-SyscallMap` | Parses `ntdll.dll` (or `win32u.dll` with `-Shadow`) from disk, validates `4C 8B D1 B8` syscall stubs on `Nt*` exports, and maps syscall indices (`number & 0xFFF` for shadow) to function names |
+| `Enum-SsdtTable` | Walks `KeServiceDescriptorTable` in kernel memory, decodes 32-bit entries (`offset >> 4` for relative offset, `offset & 0xF` for stack params), resolves VAs to modules, and flags entries outside `ntoskrnl.exe` (`-HooksOnly`) |
+| `Enum-ShadowSsdtTable` | Walks descriptor 1 (`+0x20`) of `KeServiceDescriptorTableShadow` for GUI/win32k syscalls, decodes entries, resolves VAs to modules, and flags entries outside `win32k*.sys` (`-HooksOnly`) |
+| `Resolve-SsdtTable` | Combines `Get-SyscallMap` with `Enum-SsdtTable` or `Enum-ShadowSsdtTable`, resolving per-module runtime bases, on-disk PE `ImageBase`s, `Sub_<VA>` fallbacks, and PDB RVAs |
 
 ### Object Namespace, Modules, Symbols & Firmware
 
@@ -230,6 +234,9 @@ try {
 
     $ntMod  = Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe'
     $ntBase = [Int64]$ntMod.ImageBase
+
+    Resolve-SsdtTable -Handle $hFile -Table SSDT |
+        Format-Table -Property Index,RVA,PDB,FunctionVA,StackParams,Module,Name,Base,Sub -AutoSize
 
     # Terminate test Notepad process via PsTerminateProcess
     <#
