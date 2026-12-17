@@ -37,6 +37,7 @@
 #define IOCTL_FREE_POOL            CTL_CODE(FILE_DEVICE_UNKNOWN, 0x819, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_BIND_USER_PTE        CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81A, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_UNBIND_USER_PTE      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81B, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_UNLINK_EPROCESS      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81C, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define MAX_KERNEL_CALL_ARGS 12
 
@@ -59,6 +60,23 @@ typedef struct _BIND_USER_PTE_REQUEST {
     long           InternalStatus;        // Output: Granular NTSTATUS for which step failed
     unsigned long  Reserved;              // Alignment pad
 } BIND_USER_PTE_REQUEST, * PBIND_USER_PTE_REQUEST;
+
+enum UNLINK_TARGET_MODE : unsigned long {
+    UNLINK_BY_EPROCESS_VA = 0, // Use EprocessAddress
+    UNLINK_BY_PID = 1, // Resolve PEPROCESS via TargetPid
+    UNLINK_BY_HANDLE = 2  // Resolve PEPROCESS via ProcessHandle
+};
+
+// 21. Unlink _EPROCESS ActiveProcessLinks by EPROCESS VA, PID, or Process Handle
+typedef struct _UNLINK_EPROCESS_REQUEST {
+    unsigned long      Mode;                  // Input: 0 = EprocessAddress, 1 = TargetPid, 2 = ProcessHandle
+    unsigned long      TargetPid;             // Input: Used when Mode == 1
+    unsigned long long EprocessAddress;       // Input: Used when Mode == 0
+    unsigned long long ProcessHandle;         // Input: Used when Mode == 2 (HANDLE widened to 64-bit)
+    unsigned long long ActiveProcessLinksOff; // Input: Offset of ActiveProcessLinks in _EPROCESS
+    long               InternalStatus;        // Output: Granular NTSTATUS
+    unsigned long      Reserved;              // Alignment pad
+} UNLINK_EPROCESS_REQUEST, * PUNLINK_EPROCESS_REQUEST;
 
 typedef struct _WRITE_PROC_MEM_REQUEST {
     unsigned long ProcessId;              // Input: Target PID

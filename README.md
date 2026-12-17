@@ -67,6 +67,7 @@ All IOCTLs: `FILE_DEVICE_UNKNOWN` · `METHOD_BUFFERED` · `FILE_ANY_ACCESS`
 | `0x80D` | `IOCTL_CALL_KERNEL_VA` | `Invoke-KernelFunctionAtVa` | Call any kernel function pointer with up to 12 args, returns RAX |
 | `0x80E` | `IOCTL_GET_EPROCESS` | `Get-ProcessEprocess` | Resolve PID → `EPROCESS` pointer via `PsLookupProcessByProcessId` |
 | `0x805` | `IOCTL_TERMINATE_PROCESS` | `Stop-TargetProcess` | Kernel-level process kill via `ObOpenObjectByPointer` → `ZwTerminateProcess` |
+| `0x81C` | `IOCTL_UNLINK_EPROCESS` | `Unhook-ProcessTarget` | Kernel-level process unlink by ActiveProcessLinks manipulation |
 
 ### Kernel Pool
 
