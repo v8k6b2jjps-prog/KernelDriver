@@ -45,9 +45,11 @@ All IOCTLs: `FILE_DEVICE_UNKNOWN` · `METHOD_BUFFERED` · `FILE_ANY_ACCESS`
 | Code | IOCTL | PowerShell | What it does |
 |:---:|:--|:--|:--|
 | `0x809` | `IOCTL_VA_TO_PA` | `Convert-VirtualToPhysicalAddress` | VA → PA translation for kernel or process VA (`KeStackAttachProcess`), optional page lock |
-| `0x80F` | `IOCTL_WALK_PAGE_TABLES` | `Resolve-PageTableWalk` | Manual 4-level x64 page walk: CR3 → PML4E → PDPTE → PDE → PTE. Reports 4KB / 2MB / 1GB pages |
 | — | — | `Resolve-KernelPhysicalAddress` | PFN database scan using `MiSystemPartition` page runs and `MiIdentifyPfn` to match target page |
 | — | — | `Resolve-VaToPa` | Self-mapped PTE walk extracting `PteBase` and mask from `MiGetPteAddress`, checking 4KB / 2MB / 1GB pages |
+| `0x80F` | `IOCTL_WALK_PAGE_TABLES` | `Resolve-PageTableWalk` | Manual 4-level x64 page walk: CR3 → PML4E → PDPTE → PDE → PTE. Reports 4KB / 2MB / 1GB pages |
+| `0x81D` | `IOCTL_SET_PAGE_BITS` | `Set-PageBits` | Sets PTE access bits for a target VA/PID (0x228074, 16-byte input). |
+| - | - | Get-PageBits | Reads/unpacks PTE flags for a target VA/PID (uses Resolve-PageTableWalk). |
 
 ### Hardware I/O
 

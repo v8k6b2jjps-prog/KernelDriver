@@ -38,10 +38,23 @@
 #define IOCTL_BIND_USER_PTE        CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81A, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_UNBIND_USER_PTE      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81B, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_UNLINK_EPROCESS      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81C, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_SET_PAGE_BITS        CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81D, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define MAX_KERNEL_CALL_ARGS 12
 
+enum PAGE_ACCESS_TYPE : unsigned long {
+    PAGE_ACCESS_READ = 1, // Present, Read-Only (NX set)
+    PAGE_ACCESS_WRITE = 2, // Present, Read/Write (NX set)
+    PAGE_ACCESS_EXECUTE = 3, // Present, Read/Execute (RW cleared, NX cleared)
+    PAGE_ACCESS_RWX = 4  // Present, Read/Write/Execute (NX cleared)
+};
+
 #pragma pack(push, 8)
+typedef struct _SET_PAGE_BITS_REQUEST {
+    unsigned long      ProcessId;      // Must be non-zero (4 = System)
+    unsigned long      AccessType;     // PAGE_ACCESS_TYPE
+    unsigned long long VirtualAddress;
+} SET_PAGE_BITS_REQUEST, * PSET_PAGE_BITS_REQUEST;
 
 // CacheType values matching WDK MEMORY_CACHING_TYPE:
 //   0 = MmNonCached

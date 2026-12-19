@@ -1454,6 +1454,132 @@ NTSTATUS HandleUnlinkEprocess(PUNLINK_EPROCESS_REQUEST Req) {
     }
 }
 
+static ULONG_PTR NTAPI InvLpgIpiCallback(_In_ ULONG_PTR Context) {
+    PVOID va = reinterpret_cast<PVOID>(Context);
+    __invlpg(va);
+    return 0;
+}
+
+static VOID FlushTlbForVaInCurrentContext(_In_ PVOID Va) {
+    if (g_KeFlushSingleTb) {
+        g_KeFlushSingleTb(Va, TRUE);
+        return;
+    }
+
+    __invlpg(Va);
+    KeIpiGenericCall(InvLpgIpiCallback, reinterpret_cast<ULONG_PTR>(Va));
+}
+
+NTSTATUS HandleSetPageBits(_In_ PSET_PAGE_BITS_REQUEST Req) {
+    if (!Req || Req->VirtualAddress == 0 || Req->ProcessId == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    const ULONGLONG PAGE_MASK = ~((ULONGLONG)PAGE_SIZE - 1ULL);
+    const ULONGLONG PFN_MASK = 0x0000FFFFFFFFF000ULL;
+    const ULONGLONG PTE_P = 1ULL << 0;
+    const ULONGLONG PTE_RW = 1ULL << 1;
+    const ULONGLONG PTE_NX = 1ULL << 63;
+
+    const ULONG     pid = Req->ProcessId;
+    const ULONGLONG alignedVa = Req->VirtualAddress & PAGE_MASK;
+
+    PEPROCESS targetProcess = nullptr;
+    NTSTATUS status = PsLookupProcessByProcessId(ULongToHandle(pid), &targetProcess);
+    if (!NT_SUCCESS(status) || !targetProcess) {
+        return NT_SUCCESS(status) ? STATUS_NOT_FOUND : status;
+    }
+
+    WALK_PAGE_TABLES_REQUEST walk = { 0 };
+    walk.ProcessId = pid;
+    walk.VirtualAddress = alignedVa;
+
+    status = WalkPageTablesForProcess(&walk);
+    if (!NT_SUCCESS(status) || walk.FailedLevel != 0 || walk.PageSize != PAGE_SIZE || walk.Pde == 0) {
+        ObDereferenceObject(targetProcess);
+        return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED : status;
+    }
+
+    const ULONGLONG ptePA = (walk.Pde & PFN_MASK) + (((alignedVa >> 12) & 0x1FFULL) * 8ULL);
+    const ULONGLONG pteOff = ptePA & (PAGE_SIZE - 1ULL);
+    const ULONGLONG ptePage = ptePA & PAGE_MASK;
+
+    PMDL pteMdl = nullptr;
+    PVOID mapped = MapPhysicalRamPage(ptePage, &pteMdl);
+    if (!mapped) {
+        ObDereferenceObject(targetProcess);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    BOOLEAN attached = FALSE;
+    KAPC_STATE apcState = { 0 };
+    BOOLEAN shouldFlush = FALSE;
+
+    __try {
+        volatile LONG64* slot = reinterpret_cast<volatile LONG64*>(static_cast<PUCHAR>(mapped) + pteOff);
+        const ULONGLONG prev = static_cast<ULONGLONG>(*slot);
+        ULONGLONG next = prev;
+
+        switch (Req->AccessType) {
+        case PAGE_ACCESS_READ:
+            next = (prev | PTE_P | PTE_NX) & ~PTE_RW;
+            break;
+        case PAGE_ACCESS_WRITE:
+            next = (prev | PTE_P | PTE_RW | PTE_NX);
+            break;
+        case PAGE_ACCESS_EXECUTE:
+            next = (prev | PTE_P) & ~(PTE_RW | PTE_NX);
+            break;
+        case PAGE_ACCESS_RWX:
+            next = (prev | PTE_P | PTE_RW) & ~PTE_NX;
+            break;
+        default:
+            status = STATUS_INVALID_PARAMETER;
+            __leave;
+        }
+
+        if (next != prev) {
+            const LONG64 exchanged = InterlockedCompareExchange64(
+                slot,
+                static_cast<LONG64>(next),
+                static_cast<LONG64>(prev)
+            );
+            if (static_cast<ULONGLONG>(exchanged) != prev) {
+                status = STATUS_RETRY;
+                __leave;
+            }
+            MemoryBarrier();
+            shouldFlush = TRUE;
+        }
+
+        status = STATUS_SUCCESS;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        status = GetExceptionCode();
+    }
+
+    UnmapPhysicalRamPage(mapped, pteMdl);
+
+    if (NT_SUCCESS(status) && shouldFlush) {
+        const HANDLE currentPid = PsGetCurrentProcessId();
+        const BOOLEAN isKernelVa = (alignedVa >= reinterpret_cast<ULONGLONG>(MmSystemRangeStart));
+
+        if (!isKernelVa && currentPid != ULongToHandle(pid)) {
+            KeStackAttachProcess(targetProcess, &apcState);
+            attached = TRUE;
+        }
+
+        FlushTlbForVaInCurrentContext(reinterpret_cast<PVOID>(alignedVa));
+
+        if (attached) {
+            KeUnstackDetachProcess(&apcState);
+        }
+    }
+
+    ObDereferenceObject(targetProcess);
+    return status;
+}
+
 // -------------------------------------------------------------------------
 // IRP Dispatchers & DriverEntry
 // -------------------------------------------------------------------------
@@ -1477,6 +1603,15 @@ NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
     PVOID sysBuf = Irp->AssociatedIrp.SystemBuffer;
 
 switch (code) {
+    case IOCTL_SET_PAGE_BITS:
+    if (inLen >= sizeof(SET_PAGE_BITS_REQUEST)) {
+        status = HandleSetPageBits(static_cast<PSET_PAGE_BITS_REQUEST>(sysBuf));
+    }
+    else {
+        status = STATUS_BUFFER_TOO_SMALL;
+    }
+    break;
+
     case IOCTL_UNLINK_EPROCESS:
     if (inLen >= sizeof(UNLINK_EPROCESS_REQUEST) && outLen >= sizeof(UNLINK_EPROCESS_REQUEST)) {
         status = HandleUnlinkEprocess((PUNLINK_EPROCESS_REQUEST)sysBuf);
