@@ -209,6 +209,7 @@ sc start KernelHelper
 
 ### Use
 ```powershell
+
 Clear-Host
 Write-Host
 
@@ -238,8 +239,34 @@ try {
     $ntMod  = Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe'
     $ntBase = [Int64]$ntMod.ImageBase
 
-    Resolve-SsdtTable -Handle $hFile -Table SSDT |
-        Format-Table -Property Index,RVA,PDB,FunctionVA,StackParams,Module,Name,Base,Sub -AutoSize
+    # Page Set / Info
+    #$TargetVA = [Int64](Get-gCiOptionsAddress)
+    #Test-PageBits -Handle $hFile -Execute
+    #Set-PageBits  -Handle $hFile -VA $TargetVA -ProcessId 4 -Access ([PageAccess]::RWX)
+    #Get-PageBits  -Handle $hFile -VA64 $TargetVA -ProcessId 4 | Format-List
+
+    #Resolve-SsdtTable -Handle $hFile -Table SSDT |
+    #    Format-Table -Property Index,RVA,PDB,FunctionVA,StackParams,Module,Name,Base,Sub -AutoSize
+
+    # Unhook Notepad process from ActiveList
+    <#
+    $ProcObj = Start-Process -FilePath Notepad -WindowStyle Normal -PassThru
+    $ProcID  = $ProcObj.ID
+    $hProc   = $ProcObj.Handle
+    Start-Sleep -Milliseconds 500
+
+    Unhook-ProcessTarget -Handle $hFile -TargetPid $ProcID -ActiveProcessLinksOffset $linksOff | Out-Null
+    $ProcList = @((Get-ProcessList -Handle $hFile -Source ActiveLinks).Processes | Where-Object PID -eq $ProcID)
+    "Is Process Exist  Status : {0}" -f ($ProcList.Count -gt 0)
+
+    # Nt call vs User call, 0 True vs 0 False
+    $ProcGone = (Invoke-NtCall `
+        -Dll ntdll.dll `
+        -Function ZwTerminateProcess `
+        -Values @($hProc, 0L) `
+        -Return Int32) -ge 0
+    "Process Terminate Status : {0}" -f $ProcGone
+    #>
 
     # Terminate test Notepad process via PsTerminateProcess
     <#
