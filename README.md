@@ -114,7 +114,8 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 |:--|:--|
 | `Map-Driver` | Maps an unsigned driver into kernel space (PE sections, relocations, `/GS` cookie, IAT, chunked write, `MmSetPageProtection` on 22000+, `DRIVER_OBJECT` creation, `DriverEntry`, and `DO_DEVICE_INITIALIZING` cleanup) |
 | `Enum-Callback` | Enumerates or disables/removes kernel callbacks (`Process`, `Thread`, `ImageLoad`, `Registry`, `ObProcess`, `ObThread`) via PDB RVAs, exports, `-Force`, or `OB_CALLBACK_ENTRY` patching |
-
+| `Enum-FltMgrCallbacks` | Enumerates Filter Manager filters, instances, volumes, and pre/post-operation callbacks |
+| `Remove-FltCallback` | Experimental minifilter callback removal using internal Filter Manager routines |
 ### PTE Binding & Memory Readers
 
 | Function | Description |
@@ -209,7 +210,6 @@ sc start KernelHelper
 
 ### Use
 ```powershell
-
 Clear-Host
 Write-Host
 
@@ -245,7 +245,7 @@ try {
     #Set-PageBits  -Handle $hFile -VA $TargetVA -ProcessId 4 -Access ([PageAccess]::RWX)
     #Get-PageBits  -Handle $hFile -VA64 $TargetVA -ProcessId 4 | Format-List
 
-    #Resolve-SsdtTable -Handle $hFile -Table SSDT |
+    # Resolve-SsdtTable -Handle $hFile -Table SSDT |
     #    Format-Table -Property Index,RVA,PDB,FunctionVA,StackParams,Module,Name,Base,Sub -AutoSize
 
     # Unhook Notepad process from ActiveList
@@ -316,16 +316,36 @@ try {
     #Enum-KernelTimer -Handle $hFile | ? Module -NE 'No DPC' | Sort -Property Module -Descending | Format-Table -AutoSize
     
     # Enum Callbacks
-    #Enum-Callback -Handle $hFile -Type Process
+    #Enum-Callback -Handle $hFile -Type Registry | Format-Table -AutoSize
+    #$Callbacks = Enum-FltMgrCallbacks -Handle $hFile -IncludeFilterOps #-StepDebug
+    <#
+    $Callbacks | Group-Object Frame, Filter, Instance, Scope, Slot, Flags, Callback, Module |
+        ForEach-Object {
+            $g = $_.Group[0]
+            [PSCustomObject]@{
+                Instances = $_.Count; Frame = $g.Frame; Filter = $g.Filter
+                Scope = $g.Scope; Volume = $g.Volume; Slot = $g.Slot
+                Flags = $g.Flags; Callback = $g.Callback; Instance = $g.Instance
+                Module = $g.Module
+            }
+        } | Sort-Object Frame, Filter, Scope, Slot |
+            Format-Table Instances, Frame, Filter, Scope, Volume, Slot, Flags, Callback, Instance, Module -AutoSize
+    #>
+    <#
+    Remove-FltCallback `
+        -Handle $hFile `
+        -FilterName 'cmdguard' `
+        -Method All
+    #>
 
     # self-mapped PTE walk
-    #Resolve-VaToPa -Handle $hFile -Va $ntBase #-Log
+    Resolve-VaToPa -Handle $hFile -Va $ntBase #-Log
     # SuperFetch Reverse walk
-    #Resolve-KernelPhysicalAddress -Handle $hFile -TargetVA $ntBase #-Mode Kernel
+    Resolve-KernelPhysicalAddress -Handle $hFile -TargetVA $ntBase #-Mode Kernel
     # Cr3 Page Table Walk
-    #Resolve-PageTableWalk -Handle $hFile -VA64 ([Int64]$ntBase) -ProcessID 4 | select -ExpandProperty PhysicalAddress
+    Resolve-PageTableWalk -Handle $hFile -VA64 ([Int64]$ntBase) -ProcessID 4 | select -ExpandProperty PhysicalAddress
     # MmGetPhysicalAddress Api
-    #Convert-VirtualToPhysicalAddress -Handle $hFile -VirtualAddress $ntBase  | select -ExpandProperty PhysicalAddress
+    Convert-VirtualToPhysicalAddress -Handle $hFile -VirtualAddress $ntBase  | select -ExpandProperty PhysicalAddress
 
     #Get-ProcessList -Handle $hFile -Source CsrList | select -ExpandProperty Processes
     #Get-EprocessInfo -Handle $hFile -ProcessId $PID
