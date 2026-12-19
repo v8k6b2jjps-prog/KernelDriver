@@ -1172,7 +1172,9 @@ function Get-KernelModuleList {
         Returns loaded kernel modules with base/end/name for VA->module resolution.
         Uses $KHNtApi::RtlQueryModuleInformation (ntdll.dll).
     #>
-    param([Parameter(Mandatory)][IntPtr]$Handle)
+    
+    #param([Parameter(Mandatory)]
+    #[IntPtr]$Handle)
 
     $entrySize = [UInt32]0x110
     [UInt32]$reqSize = $entrySize * 512
@@ -1219,6 +1221,149 @@ function Get-KernelModuleList {
     finally {
         [Marshal]::FreeHGlobal($buf)
     }
+}
+function Get-KernelDriverList {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [IntPtr]$Handle,
+
+        [Parameter(Mandatory = $false, Position = 0)]
+        [string]$DriverName
+    )
+
+    if (-not ([PSTypeName]'KldrDataTableEntry').Type) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+[StructLayout(LayoutKind.Explicit, Size = 0xA0)]
+public struct KldrDataTableEntry
+{
+    [FieldOffset(0x00)] public long Flink;
+    [FieldOffset(0x08)] public long Blink;
+    [FieldOffset(0x10)] public long ExceptionTable;
+    [FieldOffset(0x18)] public uint ExceptionTableSize;
+    [FieldOffset(0x20)] public long GpValue;
+    [FieldOffset(0x28)] public long NonPagedDebugInfo;
+    [FieldOffset(0x30)] public long DllBase;
+    [FieldOffset(0x38)] public long EntryPoint;
+    [FieldOffset(0x40)] public uint SizeOfImage;
+
+    [FieldOffset(0x48)] public ushort FullDllNameLength;
+    [FieldOffset(0x4A)] public ushort FullDllNameMaximumLength;
+    [FieldOffset(0x50)] public long FullDllNameBuffer;
+
+    [FieldOffset(0x58)] public ushort BaseDllNameLength;
+    [FieldOffset(0x5A)] public ushort BaseDllNameMaximumLength;
+    [FieldOffset(0x60)] public long BaseDllNameBuffer;
+
+    [FieldOffset(0x68)] public uint Flags;
+    [FieldOffset(0x6C)] public ushort LoadCount;
+    [FieldOffset(0x6E)] public ushort U1EntireField;
+
+    [FieldOffset(0x70)] public long SectionPointer;
+    [FieldOffset(0x78)] public uint CheckSum;
+    [FieldOffset(0x7C)] public uint CoverageSectionSize;
+    [FieldOffset(0x80)] public long CoverageSection;
+    [FieldOffset(0x88)] public long LoadedImports;
+    [FieldOffset(0x90)] public long Spare;
+    [FieldOffset(0x98)] public uint SizeOfImageNotRounded;
+    [FieldOffset(0x9C)] public uint TimeDateStamp;
+
+    public int SignatureLevel { get { return U1EntireField & 0x000F; } }
+    public int SignatureType  { get { return (U1EntireField >> 4) & 0x0007; } }
+    public int Frozen         { get { return (U1EntireField >> 7) & 0x0003; } }
+    public int HotPatch       { get { return (U1EntireField >> 9) & 0x0001; } }
+    public int UnusedBits     { get { return (U1EntireField >> 10) & 0x003F; } }
+}
+"@
+}
+
+    $results = [System.Collections.Generic.List[PSObject]]::new()
+
+    $ntMod = Get-KernelModuleInfo -Handle $Handle -ModuleName 'ntoskrnl.exe'
+    $loadedModuleRva = Resolve-SymbolRva -FunctionName 'PsLoadedModuleList' -ErrorAction SilentlyContinue
+
+    if (-not $ntMod -or -not $ntMod.ImageBase -or -not $loadedModuleRva -or [Int64]$loadedModuleRva -eq 0L) {
+        Write-Warning "[Get-KernelDriverList] Failed to resolve ntoskrnl.exe base or PsLoadedModuleList RVA."
+        return $null
+    }
+
+    $ntBase   = [Int64]$ntMod.ImageBase
+    $listHead = $ntBase + [Int64]$loadedModuleRva
+
+    $headRaw = Invoke-VARead -Handle $Handle -VA $listHead -BlockSize 8
+    if ($null -eq $headRaw -or $headRaw.Length -lt 8) {
+        Write-Error "[Get-KernelDriverList] Failed to read PsLoadedModuleList head at 0x$($listHead.ToString('X'))."
+        return @()
+    }
+
+    $currentEntry = [BitConverter]::ToInt64($headRaw, 0)
+    $visited      = [System.Collections.Generic.HashSet[Int64]]::new()
+
+    while ($currentEntry -ne $listHead -and $currentEntry -ne 0L) {
+        if (-not $visited.Add($currentEntry)) {
+            Write-Warning "[Get-KernelDriverList] Detected cycle in PsLoadedModuleList at 0x$($currentEntry.ToString('X')); stopping traversal."
+            break
+        }
+
+        # _KLDR_DATA_TABLE_ENTRY (64-bit, 0xa0 = 160 bytes)
+        $moduleRaw = Invoke-VARead -Handle $Handle -VA $currentEntry -BlockSize 160
+        if ($null -eq $moduleRaw -or $moduleRaw.Length -lt 160) {
+            Write-Warning "[Get-KernelDriverList] Failed to read full 0xa0 KLDR_DATA_TABLE_ENTRY at 0x$($currentEntry.ToString('X'))."
+            break
+        }
+
+        $ObjPtr = Set-IntPtr -Data $moduleRaw
+        try {
+            $KldObj = [Marshal]::PtrToStructure(
+                $ObjPtr,
+                [Type][KldrDataTableEntry]
+            )
+        }
+        finally {
+            Release-IntPtr -handle $ObjPtr -Method NtHandle
+        }
+
+        if ($KldObj.BaseDllNameBuffer -ne 0L -and $KldObj.BaseDllNameLength -gt 0) {
+            $nameRaw = Invoke-VARead -Handle $Handle -VA $KldObj.BaseDllNameBuffer -BlockSize $KldObj.BaseDllNameLength
+            if ($null -ne $nameRaw -and $nameRaw.Length -ge $KldObj.BaseDllNameLength) {
+                $currentDriverName = [System.Text.Encoding]::Unicode.GetString($nameRaw, 0, $KldObj.BaseDllNameLength)
+
+                if ([string]::IsNullOrEmpty($DriverName) -or ($currentDriverName -ieq $DriverName)) {
+                    $fullPath = $null
+                    if ($KldObj.FullDllNameBuffer -ne 0L -and $KldObj.FullDllNameLength -gt 0) {
+                        $fullRaw = Invoke-VARead -Handle $Handle -VA $KldObj.FullDllNameBuffer -BlockSize $KldObj.FullDllNameLength
+                        if ($null -ne $fullRaw -and $fullRaw.Length -ge $KldObj.FullDllNameLength) {
+                            $fullPath = [System.Text.Encoding]::Unicode.GetString($fullRaw, 0, $KldObj.FullDllNameLength)
+                        }
+                    }
+
+                    $imgSizeInt64 = [Int64]$KldObj.SizeOfImage
+                    $results.Add([PSCustomObject]@{
+                        Source       = 'DriverList'
+                        Name         = $currentDriverName
+                        FullPath     = $fullPath
+                        ImageBase    = $KldObj.DllBase
+                        ImageEnd     = $KldObj.DllBase + $imgSizeInt64
+                        ImageSize    = $imgSizeInt64
+                        EntryPoint   = $KldObj.EntryPoint
+                        EntryAddress = $currentEntry
+                        RawEntry     = $KldObj
+                    })
+                }
+            }
+        }
+
+        # Advance to next entry in PsLoadedModuleList
+        if ($null -eq $KldObj -or $KldObj.Flink -eq 0L) {
+            break
+        }
+        $currentEntry = $KldObj.Flink
+    }
+
+    return $results.ToArray()
 }
 function Resolve-KernelPhysicalAddress {
     [CmdletBinding()]
@@ -1851,6 +1996,39 @@ function Get-Int64FromBytes {
     param([byte[]]$Bytes, [int]$Offset)
     if ($Offset + 8 -gt $Bytes.Length) { return 0L }
     return [BitConverter]::ToInt64($Bytes, $Offset)
+}
+function Invoke-VARead {
+    param(
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [Parameter(Mandatory)][Int64]$VA,
+        [int]$BlockSize = 8,
+        [switch]$AsLong
+    )
+    Assert-KernelHandle $Handle
+    if ($VA -ge 0L) { return $null }
+
+    $readSize = if ($AsLong) { 8 } else { $BlockSize }
+    if ($readSize -le 0) { return $null }
+
+    $res = Read-KernelVaToUserAlloc -Handle $Handle -TargetVA $VA -Size $readSize
+    if ($null -eq $res -or -not $res.Status.Success -or $res.AllocatedUserPtr -eq [IntPtr]::Zero) {
+        return $null
+    }
+
+    try {
+        if ($AsLong) {
+            return [Int64][Marshal]::ReadInt64($res.AllocatedUserPtr, 0)
+        }
+        $bytes = New-Object byte[] $readSize
+        [Marshal]::Copy($res.AllocatedUserPtr, $bytes, 0, $readSize)
+        return $bytes
+    }
+    catch {
+        return $null
+    }
+    finally {
+        Release-IntPtr -handle $res.AllocatedUserPtr -Method NtHandle
+    }
 }
 #endregion
 #region Helpers
@@ -7033,39 +7211,6 @@ function Remove-FltCallback {
 }
 #endregion Callback Enumeration
 #region ObjectDirectory
-function Invoke-VARead {
-    param(
-        [Parameter(Mandatory)][IntPtr]$Handle,
-        [Parameter(Mandatory)][Int64]$VA,
-        [int]$BlockSize = 8,
-        [switch]$AsLong
-    )
-    Assert-KernelHandle $Handle
-    if ($VA -ge 0L) { return $null }
-
-    $readSize = if ($AsLong) { 8 } else { $BlockSize }
-    if ($readSize -le 0) { return $null }
-
-    $res = Read-KernelVaToUserAlloc -Handle $Handle -TargetVA $VA -Size $readSize
-    if ($null -eq $res -or -not $res.Status.Success -or $res.AllocatedUserPtr -eq [IntPtr]::Zero) {
-        return $null
-    }
-
-    try {
-        if ($AsLong) {
-            return [Int64][Marshal]::ReadInt64($res.AllocatedUserPtr, 0)
-        }
-        $bytes = New-Object byte[] $readSize
-        [Marshal]::Copy($res.AllocatedUserPtr, $bytes, 0, $readSize)
-        return $bytes
-    }
-    catch {
-        return $null
-    }
-    finally {
-        Release-IntPtr -handle $res.AllocatedUserPtr -Method NtHandle
-    }
-}
 function Parse-DriverFromDevice {
     [CmdletBinding()]
     param (
@@ -8463,21 +8608,30 @@ function Format-FirmwareTables {
 Clear-Host
 Write-Host
 
-if (-not (Test-Path Function:\Invoke-SeValidateImageHeaderHook)) {
-  Write-Error "Load PPLcontrol.ps1 for missing exports"
-  return
+$hFile    = 0L
+$IsLoaded = $null -ne (Get-KernelModuleList | ? Name -Match KernelHelper.sys)
+
+if (-not $IsLoaded) {   
+    if (-not (Test-Path Function:\Invoke-SeValidateImageHeaderHook)) {
+      Write-Error "Load PPLcontrol.ps1 for missing exports"
+      return
+    }
+
+    # Windows 11 Case, Must Disable HVCI
+    # Invoke-Driver, export from PPLcontrol.ps1
+    # Invoke-Driver -DriverPath 'D:\Working Project\KernelHelper.sys' -DeviceName KernelHelper
+    # $hFile = Session get from printOut
+
+    # Windows 10 Case, HVCI is off by design
+    # SeValidateImageHeaderHook, export from PPLcontrol.ps1
+    Invoke-SeValidateImageHeaderHook -Install
+    $hFile = Get-DriverHandle KernelHelper -LoadService
+    Invoke-SeValidateImageHeaderHook -Remove
 }
 
-# Windows 11 Case, Must Disable HVCI
-# Invoke-Driver, export from PPLcontrol.ps1
-# Invoke-Driver -DriverPath 'D:\Working Project\KernelHelper.sys' -DeviceName KernelHelper
-# $hFile = Session get from printOut
-
-# Windows 10 Case, HVCI is off by design
-# SeValidateImageHeaderHook, export from PPLcontrol.ps1
-Invoke-SeValidateImageHeaderHook -Install
-$hFile = Get-DriverHandle KernelHelper -LoadService
-Invoke-SeValidateImageHeaderHook -Remove
+if ($hFile -eq 0L) {
+  $hFile = Get-DriverHandle KernelHelper -LoadService
+}
 
 Assert-KernelHandle -Handle $hFile
 Write-Host
@@ -8488,6 +8642,9 @@ try {
 
     $ntMod  = Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe'
     $ntBase = [Int64]$ntMod.ImageBase
+
+    Get-KernelModuleList | ? Name -Match KernelHelper.sys
+    Get-KernelDriverList -Handle $hFile -DriverName KernelHelper.sys
 
     # Page Set / Info
     #$TargetVA = [Int64](Get-gCiOptionsAddress)

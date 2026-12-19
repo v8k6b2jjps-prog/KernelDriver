@@ -142,6 +142,7 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 | `Parse-ObjectDirectory` | Walks the NT object directory tree starting at `ObpRootDirectoryObject` with loop detection and `-FilterPath` / `-AsObject` |
 | `Parse-DriverFromDevice` | Resolves owning driver name/path from a device body or symlink with `DriverCache` |
 | `Get-KernelModuleList` | Lists loaded kernel modules (`Name`, `ImageBase`, `ImageEnd`, `ImageSize`, `FullPath`) via `RtlQueryModuleInformation` |
+| `Get-KernelDriverList` | Walks PsLoadedModuleList via KldrDataTableEntry (0xa0) | Source, Name, FullPath, ImageBase, ImageEnd, ImageSize, EntryPoint, EntryAddress, RawEntry |
 | `Resolve-VaToModule` | Maps a kernel virtual address to its owning module name using `Get-KernelModuleList` |
 | `Resolve-ExportAddress` | Parses a PE file on disk to resolve an exported function's RVA, file offset, static base, and raw bytes |
 | `Resolve-SymbolRva` | Extracts CodeView (`RSDS`) info from a PE, downloads the PDB from Microsoft's symbol server if missing, and resolves symbol RVAs via `dbghelp.dll` |
