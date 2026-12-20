@@ -39,21 +39,48 @@
 #define IOCTL_UNBIND_USER_PTE      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81B, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_UNLINK_EPROCESS      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81C, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_SET_PAGE_BITS        CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81D, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_MDL_WRITE            CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81F, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_ATOMIC_PATCH         CTL_CODE(FILE_DEVICE_UNKNOWN, 0x820, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_CR0_WRITE            CTL_CODE(FILE_DEVICE_UNKNOWN, 0x81E, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define MAX_KERNEL_CALL_ARGS 12
+#define MDL_WRITE_MAX_SIZE  (64 * 1024)   // 64 KB cap
 
 enum PAGE_ACCESS_TYPE : unsigned long {
-    PAGE_ACCESS_READ = 1, // Present, Read-Only (NX set)
-    PAGE_ACCESS_WRITE = 2, // Present, Read/Write (NX set)
-    PAGE_ACCESS_EXECUTE = 3, // Present, Read/Execute (RW cleared, NX cleared)
-    PAGE_ACCESS_RWX = 4  // Present, Read/Write/Execute (NX cleared)
+    PAGE_ACCESS_READ    = 1,
+    PAGE_ACCESS_WRITE   = 2,
+    PAGE_ACCESS_EXECUTE = 3,
+    PAGE_ACCESS_RWX     = 4
 };
 
 #pragma pack(push, 8)
+
+typedef struct _MDL_WRITE_REQUEST {
+    ULONGLONG  TargetVA;      // kernel virtual address to write to
+    ULONG      Size;          // bytes to write (1 .. MDL_WRITE_MAX_SIZE)
+    ULONG      Reserved;      // alignment padding
+    // UCHAR   Data[];        // inline payload follows
+} MDL_WRITE_REQUEST, *PMDL_WRITE_REQUEST;
+
+typedef struct _CR0_WRITE_REQUEST {
+    unsigned long long TargetVA;       // Where to write (kernel VA only)
+    unsigned long      Size;           // Byte count (max 0x10000 = 64 KB)
+    unsigned long      Reserved;
+    // Data buffer follows immediately after this header
+} CR0_WRITE_REQUEST, * PCR0_WRITE_REQUEST;
+
+typedef struct _ATOMIC_PATCH_REQUEST {
+    ULONGLONG  TargetVA;      // kernel virtual address (8-byte aligned)
+    LONGLONG   ExpectedValue; // comparand
+    LONGLONG   NewValue;      // exchange value
+    LONGLONG   PreviousValue; // [out] value that was at TargetVA
+} ATOMIC_PATCH_REQUEST, *PATOMIC_PATCH_REQUEST;
+
 typedef struct _SET_PAGE_BITS_REQUEST {
-    unsigned long      ProcessId;      // Must be non-zero (4 = System)
-    unsigned long      AccessType;     // PAGE_ACCESS_TYPE
+    unsigned long      ProcessId;
+    unsigned long      AccessType;
     unsigned long long VirtualAddress;
+    unsigned long long PreviousPte;       // <<< NEW: driver writes previous PTE here
 } SET_PAGE_BITS_REQUEST, * PSET_PAGE_BITS_REQUEST;
 
 // CacheType values matching WDK MEMORY_CACHING_TYPE:
