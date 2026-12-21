@@ -10,7 +10,7 @@ Windows kernel-mode WDM driver with a PowerShell client for low-level system res
 
 | File | Role |
 |:--|:--|
-| `Shared.h` | Device names, 28 IOCTL codes (`0x801`–`0x820`), packed request structs (`#pragma pack(push, 8)`) |
+| `Shared.h` | Device names, 29 IOCTL codes (`0x801`–`0x821`), packed request structs (`#pragma pack(push, 8)`) |
 | `Driver.cpp` | Kernel driver — MDL mapping, page table walker, MmCopyMemory, core-pinned MSR, pool tracker, PE mapper |
 | `Helper.ps1` | PowerShell client — typed wrappers for every IOCTL + pure-PS process protection via EPROCESS patching |
 
@@ -30,6 +30,7 @@ All IOCTLs: `FILE_DEVICE_UNKNOWN` · `METHOD_BUFFERED` · `FILE_ANY_ACCESS`
 | `0x814` | `IOCTL_WRITE_PROCESS_MEM` | `Write-ProcessMemory` | Cross-process write via `MmCopyVirtualMemory` |
 | `0x81E` | `IOCTL_CR0_WRITE` | `Write-KernelViaCr0` | Clear CR0.WP → write to read-only kernel VA → restore. **Blocked by Hyper-V** — use MDL method instead |
 | `0x81F` | `IOCTL_MDL_WRITE` | `Write-KernelViaMdl` | Write to any kernel VA via MDL remap (`IoAllocateMdl` → `MmMapLockedPagesSpecifyCache` with RW). Works under Hyper-V |
+| `0x821` | `IOCTL_MDL_PROTECT_WRITE` | `Write-KernelViaMdlProtect` | Write to any kernel VA by flipping the existing MDL mapping's protection via `MmProtectMdlSystemAddress` (no second VA alias) |
 | `0x820` | `IOCTL_ATOMIC_PATCH` | `Invoke-AtomicPatch` | 8-byte atomic CAS at kernel VA via `MmMapIoSpace` physical mapping + `InterlockedCompareExchange64` |
 
 ### Memory — Physical & I/O Space
@@ -56,15 +57,16 @@ All IOCTLs: `FILE_DEVICE_UNKNOWN` · `METHOD_BUFFERED` · `FILE_ANY_ACCESS`
 
 ### Writing to Protected / Read-Only Memory
 
-Five methods for writing to kernel addresses that are normally read-only (`.text` sections, guard pages, etc.). Each takes a different path around page-level write protection:
+Six methods for writing to kernel addresses that are normally read-only (`.text` sections, guard pages, etc.). Each takes a different path around page-level write protection:
 
 | Method | PowerShell | How it works | Hyper-V safe |
 |:--|:--|:--|:---:|
-| **MDL Remap** | `Write-KernelViaMdl` | Build MDL over target VA → `MmMapLockedPagesSpecifyCache` creates a second writable mapping of the same physical page → write through alias → tear down | ✅ Yes |
-| **CR0.WP Clear** | `Write-KernelViaCr0` | Disable interrupts → clear CR0 bit 16 (WP) → write → restore CR0. Hyper-V traps CR0.WP unconditionally via VMCS mask (`or rax, 0xb70830`) → #GP | ❌ No |
-| **Atomic CAS** | `Invoke-AtomicPatch` | VA → PA → `MmMapIoSpace` writable mapping → `InterlockedCompareExchange64` (8-byte atomic swap) | ✅ Yes |
-| **Physical Write** | `Write-PhysicalMemory` | Translate VA → PA manually, then write via page-aligned `MmMapIoSpace` | ✅ Yes |
-| **PTE Rebind** | `Map-KernelAddress` + `Set-PageBits` | Remap kernel page into user space via PTE manipulation (CAS swap + TLB flush), or flip PTE access bits directly | ✅ Yes |
+| **MDL Remap** | `Write-KernelViaMdl` | MDL → `MmMapLockedPagesSpecifyCache` creates a second RW alias of the same physical page | ✅ Yes |
+| **MDL Protect** | `Write-KernelViaMdlProtect` | MDL → `MmProtectMdlSystemAddress` flips existing mapping to RW (no second VA) | ✅ Yes |
+| **CR0.WP Clear** | `Write-KernelViaCr0` | `cli` → clear CR0.WP → write → restore. Hyper-V traps via VMCS mask → #GP | ❌ No |
+| **Physical Write** | `Write-PhysicalMemory` | VA → PA → page-aligned `MmMapIoSpace` write | ✅ Yes |
+| **PTE Rebind** | `Map-KernelAddress` + `Set-PageBits` | PTE CAS swap + TLB flush, or flip PTE access bits directly | ✅ Yes |
+| **Atomic CAS** | `Invoke-AtomicPatch` | VA → PA → `MmMapIoSpace` + `InterlockedCompareExchange64` (8-byte swap) | ✅ Yes |
 
 > **Note:** On any system running Hyper-V (VBS, WSL2, Docker, Credential Guard, Sandbox), the hypervisor sets CR0.WP in the VMCS `CR0_GUEST_HOST_MASK` unconditionally — not just when HVCI is enforced. Any `mov cr0` that touches bit 16 triggers a VM-exit → #GP (`STATUS_PRIVILEGED_INSTRUCTION` / `0xC0000096`). Use `Write-KernelViaMdl` as the default write method.
 

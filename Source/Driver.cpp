@@ -1894,6 +1894,104 @@ NTSTATUS HandleCr0Write(_In_ PVOID SystemBuffer, _In_ ULONG InputLength) {
     return status;
 }
 
+/*
+ * HandleMdlProtectWrite – Write to a kernel VA by temporarily changing
+ * the MDL system mapping's protection to PAGE_READWRITE via
+ * MmProtectMdlSystemAddress instead of creating a second VA alias.
+ *
+ * Uses the same MDL_WRITE_REQUEST struct and 64 KB cap as HandleMdlWrite.
+ */
+NTSTATUS HandleMdlProtectWrite(PVOID InputBuffer, ULONG InputLength) {
+
+    if (InputLength < sizeof(MDL_WRITE_REQUEST))
+        return STATUS_BUFFER_TOO_SMALL;
+
+    PMDL_WRITE_REQUEST Req = (PMDL_WRITE_REQUEST)InputBuffer;
+
+    if (Req->Size == 0 || Req->Size > MDL_WRITE_MAX_SIZE)
+        return STATUS_INVALID_PARAMETER;
+
+    ULONG expectedLen = sizeof(MDL_WRITE_REQUEST) + Req->Size;
+    if (InputLength < expectedLen)
+        return STATUS_BUFFER_TOO_SMALL;
+
+    PVOID targetVa = (PVOID)Req->TargetVA;
+
+    if ((ULONG_PTR)targetVa < (ULONG_PTR)MmSystemRangeStart)
+        return STATUS_INVALID_PARAMETER;
+
+    PUCHAR payloadSrc = (PUCHAR)Req + sizeof(MDL_WRITE_REQUEST);
+
+    PVOID dataBuf = ExAllocatePool2(POOL_FLAG_NON_PAGED, Req->Size, 'pMKH');
+    if (!dataBuf)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    RtlCopyMemory(dataBuf, payloadSrc, Req->Size);
+
+    PUCHAR dstVa = (PUCHAR)targetVa;
+    PUCHAR srcBuf = (PUCHAR)dataBuf;
+    SIZE_T remaining = (SIZE_T)Req->Size;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    while (remaining > 0) {
+        ULONG_PTR pageOffset = (ULONG_PTR)dstVa & (PAGE_SIZE - 1);
+        SIZE_T chunk = PAGE_SIZE - pageOffset;
+        if (chunk > remaining) chunk = remaining;
+
+        PMDL mdl = IoAllocateMdl(dstVa, (ULONG)chunk, FALSE, FALSE, nullptr);
+        if (!mdl) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
+
+        __try {
+            MmProbeAndLockPages(mdl, KernelMode, IoReadAccess);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            IoFreeMdl(mdl);
+            status = GetExceptionCode();
+            break;
+        }
+
+        PVOID systemVa = MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority);
+        if (!systemVa) {
+            MmUnlockPages(mdl);
+            IoFreeMdl(mdl);
+            status = STATUS_UNSUCCESSFUL;
+            break;
+        }
+
+        status = MmProtectMdlSystemAddress(mdl, PAGE_READWRITE);
+        if (!NT_SUCCESS(status)) {
+            MmUnlockPages(mdl);
+            IoFreeMdl(mdl);
+            break;
+        }
+
+        __try {
+            RtlCopyMemory(systemVa, srcBuf, chunk);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) {
+            status = GetExceptionCode();
+        }
+
+        MmProtectMdlSystemAddress(mdl, PAGE_READONLY);
+
+        MmUnlockPages(mdl);
+        IoFreeMdl(mdl);
+
+        if (!NT_SUCCESS(status))
+            break;
+
+        dstVa += chunk;
+        srcBuf += chunk;
+        remaining -= chunk;
+    }
+
+    ExFreePoolWithTag(dataBuf, 'pMKH');
+    return status;
+}
+
 // -------------------------------------------------------------------------
 // IRP Dispatchers & DriverEntry
 // -------------------------------------------------------------------------
@@ -1925,6 +2023,13 @@ switch (code) {
         status = STATUS_BUFFER_TOO_SMALL;
     }
     break;
+
+    case IOCTL_MDL_PROTECT_WRITE:
+    {
+        status = HandleMdlProtectWrite(sysBuf, inLen);
+        info = 0;
+        break;
+    }
 	
 	case IOCTL_MDL_WRITE:
     {
