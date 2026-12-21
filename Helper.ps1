@@ -8826,7 +8826,7 @@ enum CodeIntegrityOptions {
     None                    = 0x0000
     CiDebugFlag0            = 0x0001      # Registry: DebugFlags bit 0. In default value.
     Enabled                 = 0x0002      # CI enforcement active. TEST cl,2 on g_CiOptions.
-    CiOption4               = 0x0004      # TEST al,4 on g_CiOptions @ 0x51E03. Purpose undetermined.
+    CiPolicyActive          = 0x0004      # CiInitialize: OR ecx,6 — set with Enabled when SI policy enforcement active. CiValidateImageHeader: controls reprieve strictness.
     TestSign                = 0x0008      # BCD TESTSIGNING option. In default value.
     AllowDebugWithEnabled   = 0x0010      # Registry: DebugFlags bit 4.
     FlightSign              = 0x0020      # SI policy: allow flight-signed code. In default value.
