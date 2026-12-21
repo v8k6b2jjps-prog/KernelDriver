@@ -10,7 +10,7 @@ Windows kernel-mode WDM driver with a PowerShell client for low-level system res
 
 | File | Role |
 |:--|:--|
-| `Shared.h` | Device names, 25 IOCTL codes (`0x801`–`0x819`), packed request structs (`#pragma pack(push, 8)`) |
+| `Shared.h` | Device names, 28 IOCTL codes (`0x801`–`0x820`), packed request structs (`#pragma pack(push, 8)`) |
 | `Driver.cpp` | Kernel driver — MDL mapping, page table walker, MmCopyMemory, core-pinned MSR, pool tracker, PE mapper |
 | `Helper.ps1` | PowerShell client — typed wrappers for every IOCTL + pure-PS process protection via EPROCESS patching |
 
@@ -28,6 +28,9 @@ All IOCTLs: `FILE_DEVICE_UNKNOWN` · `METHOD_BUFFERED` · `FILE_ANY_ACCESS`
 | `0x802` | `IOCTL_WRITE_KERNEL_VA` | `Write-KernelVaMemory` | Write to any kernel VA including read-only `.text` pages (MDL + `PAGE_READWRITE`) |
 | `0x806` | `IOCTL_READ_PROCESS_MEM` | `Read-ProcessMemory` | Cross-process read via `MmCopyVirtualMemory` |
 | `0x814` | `IOCTL_WRITE_PROCESS_MEM` | `Write-ProcessMemory` | Cross-process write via `MmCopyVirtualMemory` |
+| `0x81E` | `IOCTL_CR0_WRITE` | `Write-KernelViaCr0` | Clear CR0.WP → write to read-only kernel VA → restore. **Blocked by Hyper-V** — use MDL method instead |
+| `0x81F` | `IOCTL_MDL_WRITE` | `Write-KernelViaMdl` | Write to any kernel VA via MDL remap (`IoAllocateMdl` → `MmMapLockedPagesSpecifyCache` with RW). Works under Hyper-V |
+| `0x820` | `IOCTL_ATOMIC_PATCH` | `Invoke-AtomicPatch` | 8-byte atomic CAS at kernel VA via `MmMapIoSpace` physical mapping + `InterlockedCompareExchange64` |
 
 ### Memory — Physical & I/O Space
 
@@ -50,6 +53,20 @@ All IOCTLs: `FILE_DEVICE_UNKNOWN` · `METHOD_BUFFERED` · `FILE_ANY_ACCESS`
 | `0x80F` | `IOCTL_WALK_PAGE_TABLES` | `Resolve-PageTableWalk` | Manual 4-level x64 page walk: CR3 → PML4E → PDPTE → PDE → PTE. Reports 4KB / 2MB / 1GB pages |
 | `0x81D` | `IOCTL_SET_PAGE_BITS` | `Set-PageBits` | Sets PTE access bits for a target VA/PID (0x228074, 16-byte input). |
 | - | - | Get-PageBits | Reads/unpacks PTE flags for a target VA/PID (uses Resolve-PageTableWalk). |
+
+### Writing to Protected / Read-Only Memory
+
+Five methods for writing to kernel addresses that are normally read-only (`.text` sections, guard pages, etc.). Each takes a different path around page-level write protection:
+
+| Method | PowerShell | How it works | Hyper-V safe |
+|:--|:--|:--|:---:|
+| **MDL Remap** | `Write-KernelViaMdl` | Build MDL over target VA → `MmMapLockedPagesSpecifyCache` creates a second writable mapping of the same physical page → write through alias → tear down | ✅ Yes |
+| **CR0.WP Clear** | `Write-KernelViaCr0` | Disable interrupts → clear CR0 bit 16 (WP) → write → restore CR0. Hyper-V traps CR0.WP unconditionally via VMCS mask (`or rax, 0xb70830`) → #GP | ❌ No |
+| **Atomic CAS** | `Invoke-AtomicPatch` | VA → PA → `MmMapIoSpace` writable mapping → `InterlockedCompareExchange64` (8-byte atomic swap) | ✅ Yes |
+| **Physical Write** | `Write-PhysicalMemory` | Translate VA → PA manually, then write via page-aligned `MmMapIoSpace` | ✅ Yes |
+| **PTE Rebind** | `Map-KernelAddress` + `Set-PageBits` | Remap kernel page into user space via PTE manipulation (CAS swap + TLB flush), or flip PTE access bits directly | ✅ Yes |
+
+> **Note:** On any system running Hyper-V (VBS, WSL2, Docker, Credential Guard, Sandbox), the hypervisor sets CR0.WP in the VMCS `CR0_GUEST_HOST_MASK` unconditionally — not just when HVCI is enforced. Any `mov cr0` that touches bit 16 triggers a VM-exit → #GP (`STATUS_PRIVILEGED_INSTRUCTION` / `0xC0000096`). Use `Write-KernelViaMdl` as the default write method.
 
 ### Hardware I/O
 

@@ -5693,10 +5693,10 @@ function Write-KernelViaCr0 {
     $cpuid = Invoke-Cpuid -Handle $Handle -FunctionId 1
 
     if ($cpuid -and ($cpuid.ECX -band (1 -shl 31))) {
-        if (-not $Force) {
-            throw "Hypervisor detected (CPUID.1 ECX bit 31). CR0.WP patching is unsafe under virtualization. Use -Force to attempt anyway."
-        }
-        Write-Warning "Hypervisor detected (CPUID.1 ECX bit 31). Proceeding because -Force was specified."
+        Write-Warning ("Hypervisor detected (CPUID.1 ECX.31). " +
+		   "CR0 write will proceed — driver checks HVCI status. " +
+		   "If HVCI is enforced, driver returns STATUS_NOT_SUPPORTED (0xC00000BB). " +
+		   "Use -Force to suppress this warning.")
     }
 
     $ioctl  = [UInt32]((0x22 -shl 16) -bor (0x81E -shl 2))

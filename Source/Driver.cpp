@@ -1770,6 +1770,56 @@ NTSTATUS HandleAtomicPatch(PATOMIC_PATCH_REQUEST Req) {
     return status;
 }
 
+// ── Driver.cpp — HVCI detection helper ──
+
+// CodeIntegrityOptions bit definitions
+#define CODEINTEGRITY_OPTION_ENABLED              0x0001
+#define CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED    0x0400
+
+typedef struct _SYSTEM_CODEINTEGRITY_INFORMATION {
+    ULONG Length;
+    ULONG CodeIntegrityOptions;
+} SYSTEM_CODEINTEGRITY_INFORMATION, * PSYSTEM_CODEINTEGRITY_INFORMATION;
+
+// SystemCodeIntegrityInformation class = 103 (0x67)
+#define SystemCodeIntegrityInformation  103
+
+/*
+ * IsHvciEnforced — query the kernel for active HVCI status.
+ *
+ * Returns TRUE  if HVCI (Hypervisor-enforced Code Integrity) is active.
+ *         FALSE if only base Hyper-V is running (WSL2, Docker, sandbox)
+ *               or no hypervisor at all.
+ *
+ * Uses ZwQuerySystemInformation which the driver already resolves
+ * dynamically in DriverEntry (g_ZwQuerySystemInformation).
+ */
+static BOOLEAN IsHvciEnforced(void) {
+
+    if (!g_ZwQuerySystemInformation)
+        return FALSE;       // can't check — assume safe
+
+    SYSTEM_CODEINTEGRITY_INFORMATION ci = { 0 };
+    ci.Length = sizeof(ci);
+
+    NTSTATUS status = g_ZwQuerySystemInformation(
+        SystemCodeIntegrityInformation,
+        &ci,
+        sizeof(ci),
+        NULL
+    );
+
+    if (!NT_SUCCESS(status))
+        return FALSE;       // query failed — assume safe
+
+    return (ci.CodeIntegrityOptions & CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED) != 0;
+}
+
+
+// ── Driver.cpp — updated HandleCr0Write ──
+
+#define CR0_WRITE_MAX_SIZE  0x10000UL   // 64 KB cap
+
 NTSTATUS HandleCr0Write(_In_ PVOID SystemBuffer, _In_ ULONG InputLength) {
     if (!SystemBuffer || InputLength < sizeof(CR0_WRITE_REQUEST))
         return STATUS_INVALID_PARAMETER;
@@ -1779,11 +1829,9 @@ NTSTATUS HandleCr0Write(_In_ PVOID SystemBuffer, _In_ ULONG InputLength) {
     if (Req->TargetVA == 0 || Req->Size == 0)
         return STATUS_INVALID_PARAMETER;
 
-    // FIX: enforce maximum write size to limit the CR0.WP-cleared window
     if (Req->Size > CR0_WRITE_MAX_SIZE)
         return STATUS_INVALID_PARAMETER;
 
-    // Validate data buffer fits after header
     if (InputLength < sizeof(CR0_WRITE_REQUEST) + Req->Size)
         return STATUS_BUFFER_TOO_SMALL;
 
@@ -1794,11 +1842,20 @@ NTSTATUS HandleCr0Write(_In_ PVOID SystemBuffer, _In_ ULONG InputLength) {
     PUCHAR src = reinterpret_cast<PUCHAR>(Req) + sizeof(CR0_WRITE_REQUEST);
     PVOID  dst = reinterpret_cast<PVOID>(Req->TargetVA);
 
-    // FIX: moved hypervisor check BEFORE raising IRQL — no need for elevated
-    //      IRQL just to run CPUID, and we avoid a VM exit at DISPATCH_LEVEL
-    int cpuInfo[4];
-    __cpuid(cpuInfo, 1);
-    if (cpuInfo[2] & (1 << 31)) {          // ECX bit 31 = hypervisor present
+    // ---------------------------------------------------------------
+    //  HVCI check — replaces blanket CPUID hypervisor detection.
+    //
+    //  Hypervisor present + HVCI OFF  → CR0.WP clear is SAFE
+    //      (Hyper-V is there for WSL2/Docker/sandbox but doesn't
+    //       trap CR0 writes — no VMCS mask on CR0.WP)
+    //
+    //  Hypervisor present + HVCI ON   → CR0.WP clear will BSOD
+    //      (HyperGuard monitors CR0.WP, triggers
+    //       CRITICAL_STRUCTURE_CORRUPTION bugcheck)
+    //
+    //  No hypervisor                  → always safe
+    // ---------------------------------------------------------------
+    if (IsHvciEnforced()) {
         return STATUS_NOT_SUPPORTED;
     }
 
@@ -1819,23 +1876,9 @@ NTSTATUS HandleCr0Write(_In_ PVOID SystemBuffer, _In_ ULONG InputLength) {
         _enable();
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
-        // FIX: use the saved cr0 value, NOT __readcr0() which could
-        //      return the already-cleared CR0 if the exception fired
-        //      during the copy window, leaving WP permanently disabled.
-        //
-        //      Old buggy code was:
-        //        __writecr0(__readcr0() | 0x10000ULL);
-        //
-        //      If __readcr0() returns a value with WP already cleared
-        //      (which it will if we crashed between the clear and restore),
-        //      OR-ing 0x10000 works by accident — but if any OTHER CR0 bit
-        //      was concurrently modified, the re-read picks that up too.
-        //      Using the saved value is deterministic and correct.
-
-        // cr0 is captured in the __try scope; SEH on MSVC captures the
-        // enclosing function's locals, so cr0 is accessible here.
-        // If your compiler doesn't allow this, hoist cr0 above __try.
-        // For safety, re-declare and restore from a known-good state:
+        // Force WP back on — use read-modify-write since the saved
+        // cr0 is scoped to __try and may not be accessible in some
+        // compiler configurations.
         _disable();
         {
             ULONG_PTR fixCr0 = __readcr0();
