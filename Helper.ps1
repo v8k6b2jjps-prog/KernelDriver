@@ -2475,6 +2475,191 @@ public static class NtH {}
         'Int8'  { [Byte]($r -band 0xFF) }
     }
 }
+function Invoke-Syscall {
+    <#
+    .SYNOPSIS
+        Executes a raw syscall by number, bypassing ntdll stubs entirely.
+    .DESCRIPTION
+        Builds a minimal x64 syscall stub in executable memory:
+            mov r10, rcx
+            mov eax, <ID>
+            syscall
+            ret
+        Then invokes it via delegate with the supplied arguments.
+
+        Can resolve the syscall number automatically from the on-disk ntdll
+        (via Get-SyscallMap) when given -Name, or accept a raw number
+        with -ID. If the function has no syscall stub in ntdll
+        (e.g. NtQuerySystemTime), falls back to SSDT lookup via -Handle.
+    .PARAMETER Name
+        Nt* function name (e.g. 'NtQuerySystemInformation'). The syscall number
+        is resolved from the on-disk ntdll export table, with SSDT fallback.
+    .PARAMETER ID
+        Raw syscall index (decimal). Use when you already know the number or
+        the function isn't a standard syscall stub in ntdll.
+    .PARAMETER Handle
+        Driver handle from Get-DriverHandle. Required for SSDT fallback when
+        the function has no syscall stub in ntdll (e.g. NtQuerySystemTime).
+        Optional when the function has a valid stub or when using -ID.
+    .PARAMETER Values
+        Int64[] array of arguments, same convention as Invoke-NtCall.
+        Max 12 parameters.
+    .PARAMETER Return
+        Return type interpretation: Int64 (default), Int32, or Int8.
+    .EXAMPLE
+        # By function name - auto-resolves syscall number from disk
+        Invoke-Syscall -Name NtClose -Values @($handleValue)
+    .EXAMPLE
+        # Function with no ntdll stub - falls back to SSDT
+        $buf = [Marshal]::AllocHGlobal(8)
+        Invoke-Syscall -Name NtQuerySystemTime -Handle $hFile -Values @($buf.ToInt64())
+        [DateTime]::FromFileTimeUtc([Marshal]::ReadInt64($buf))
+        [Marshal]::FreeHGlobal($buf)
+    .EXAMPLE
+        # By raw syscall number
+        $buf = [Marshal]::AllocHGlobal(48)
+        Invoke-Syscall -ID 0x36 -Values @($buf.ToInt64(), 48, 0, 0)
+        [Marshal]::FreeHGlobal($buf)
+    #>
+    [CmdletBinding(DefaultParameterSetName = 'ByName')]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'ByName', Position = 0)]
+        [string]$Name,
+
+        [Parameter(Mandatory, ParameterSetName = 'ByNumber', Position = 0)]
+        [Int32]$ID,
+
+        [Parameter()]
+        [IntPtr]$Handle = [IntPtr]::Zero,
+
+        [Int64[]]$Values = @(),
+
+        [ValidateSet('Int64','Int32','Int8')]
+        [string]$Return = 'Int64'
+    )
+
+    # --- Resolve syscall number ---
+    if ($PSCmdlet.ParameterSetName -eq 'ByName') {
+        # Try on-disk stub first
+        $map = Get-SyscallMap
+        $entry = $map.GetEnumerator() | Where-Object { $_.Value -eq $Name } | Select-Object -First 1
+        if ($null -ne $entry) {
+            $ID = [Int32]$entry.Key
+            Write-Verbose ("Resolved {0} via ntdll map -> syscall 0x{1:X} ({1})" -f $Name, $ID)
+        } elseif ($Handle -ne [IntPtr]::Zero) {
+            # Fallback: resolve from SSDT via kernel driver
+            $ssdtEntry = Resolve-SsdtTable -Handle $Handle | Where-Object { $_.Name -eq $Name } | Select-Object -First 1
+            if ($null -ne $ssdtEntry) {
+                $ID = [Int32]$ssdtEntry.Index
+                Write-Verbose ("Resolved {0} via SSDT fallback -> syscall 0x{1:X} ({1})" -f $Name, $ID)
+            }
+            else {
+                throw "Cannot resolve syscall number for '$Name'. Not found in ntdll map or SSDT."
+            }
+        } else {
+            throw "Cannot resolve syscall number for '$Name'. Not in ntdll map. Pass -Handle for SSDT fallback."
+        }
+    }
+
+    # --- Ensure delegate types exist ---
+    if (-not ([PSTypeName]'SysH').Type) {
+        Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+[UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate long SysF0();
+[UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate long SysF1(long a);
+[UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate long SysF2(long a,long b);
+[UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate long SysF3(long a,long b,long c);
+[UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate long SysF4(long a,long b,long c,long d);
+[UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate long SysF5(long a,long b,long c,long d,long e);
+[UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate long SysF6(long a,long b,long c,long d,long e,long f);
+[UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate long SysF7(long a,long b,long c,long d,long e,long f,long g);
+[UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate long SysF8(long a,long b,long c,long d,long e,long f,long g,long h);
+[UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate long SysF9(long a,long b,long c,long d,long e,long f,long g,long h,long i);
+[UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate long SysF10(long a,long b,long c,long d,long e,long f,long g,long h,long i,long j);
+[UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate long SysF11(long a,long b,long c,long d,long e,long f,long g,long h,long i,long j,long k);
+[UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate long SysF12(long a,long b,long c,long d,long e,long f,long g,long h,long i,long j,long k,long l);
+public static class SysH {}
+'@
+    }
+
+    $n = $Values.Length
+    if ($n -gt 12) { throw "Max 12 params, got $n" }
+
+    # --- Build syscall stub in executable memory ---
+    #   4C 8B D1          mov r10, rcx
+    #   B8 xx xx xx xx    mov eax, <syscall_number>
+    #   0F 05             syscall
+    #   C3                ret
+    # Total: 12 bytes
+
+    $sysBytes = [BitConverter]::GetBytes([Int32]$ID)
+
+    $stubBytes = [byte[]]@(
+        0x4C, 0x8B, 0xD1,                                           # mov r10, rcx
+        0xB8,                                                       # mov eax, ...
+        $sysBytes[0], $sysBytes[1], $sysBytes[2], $sysBytes[3],     #   imm32 (little-endian)
+        0x0F, 0x05,                                                 # syscall
+        0xC3                                                        # ret
+    )
+
+    # VirtualAlloc RWX page
+    $pStub = $KHNtApi::VirtualAlloc(
+        [IntPtr]::Zero,
+        [IntPtr]4096,
+        0x3000,         # MEM_COMMIT | MEM_RESERVE
+        0x40            # PAGE_EXECUTE_READWRITE
+    )
+
+    if ($pStub -eq [IntPtr]::Zero) {
+        throw "VirtualAlloc failed for syscall stub."
+    }
+
+    try {
+        [Marshal]::Copy($stubBytes, 0, $pStub, $stubBytes.Length)
+
+        # Build delegate and invoke
+        $delType = @([SysF0],[SysF1],[SysF2],[SysF3],[SysF4],[SysF5],
+                     [SysF6],[SysF7],[SysF8],[SysF9],[SysF10],[SysF11],[SysF12])[$n]
+
+        $d = [Marshal]::GetDelegateForFunctionPointer($pStub, $delType)
+
+        $r = switch ($n) {
+            0  { $d.Invoke() }
+            1  { $d.Invoke($Values[0]) }
+            2  { $d.Invoke($Values[0],$Values[1]) }
+            3  { $d.Invoke($Values[0],$Values[1],$Values[2]) }
+            4  { $d.Invoke($Values[0],$Values[1],$Values[2],$Values[3]) }
+            5  { $d.Invoke($Values[0],$Values[1],$Values[2],$Values[3],$Values[4]) }
+            6  { $d.Invoke($Values[0],$Values[1],$Values[2],$Values[3],$Values[4],$Values[5]) }
+            7  { $d.Invoke($Values[0],$Values[1],$Values[2],$Values[3],$Values[4],$Values[5],$Values[6]) }
+            8  { $d.Invoke($Values[0],$Values[1],$Values[2],$Values[3],$Values[4],$Values[5],$Values[6],$Values[7]) }
+            9  { $d.Invoke($Values[0],$Values[1],$Values[2],$Values[3],$Values[4],$Values[5],$Values[6],$Values[7],$Values[8]) }
+            10 { $d.Invoke($Values[0],$Values[1],$Values[2],$Values[3],$Values[4],$Values[5],$Values[6],$Values[7],$Values[8],$Values[9]) }
+            11 { $d.Invoke($Values[0],$Values[1],$Values[2],$Values[3],$Values[4],$Values[5],$Values[6],$Values[7],$Values[8],$Values[9],$Values[10]) }
+            12 { $d.Invoke($Values[0],$Values[1],$Values[2],$Values[3],$Values[4],$Values[5],$Values[6],$Values[7],$Values[8],$Values[9],$Values[10],$Values[11]) }
+        }
+
+        # Format return
+        $result = switch ($Return) {
+            'Int64' { $r }
+            'Int32' { [BitConverter]::ToInt32([BitConverter]::GetBytes([Int64]($r -band 0xFFFFFFFF)), 0) }
+            'Int8'  { [Byte]($r -band 0xFF) }
+        }
+
+        [PSCustomObject]@{
+            Function      = if ($Name) { $Name } else { "Syscall_0x{0:X}" -f $ID }
+            ID = "0x{0:X}" -f $ID
+            ArgCount      = $n
+            NTSTATUS      = "0x{0:X8}" -f ([UInt32]($r -band 0xFFFFFFFF))
+            ReturnValue   = $result
+        }
+    }
+    finally {
+        # Free the stub
+        [void]$KHNtApi::VirtualFree($pStub, [IntPtr]::Zero, 0x8000)  # MEM_RELEASE
+    }
+}
 #endregion
 #region Internal
 function Read-KernelSafe {
@@ -5851,7 +6036,7 @@ Function Set-SsdtHook {
 
     $MapObj = $null
     try {
-        $MapObj = Map-KernelAddress -Handle $Handle `
+        $mapObj = Map-KernelAddress -Handle $Handle `
             -TargetVA $EntryAddress -Kernel
 
         if ($null -eq $MapObj -or -not $MapObj.MappedSuccessfully) {
@@ -9723,6 +9908,66 @@ try {
 
     $ntMod  = Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe'
     $ntBase = [Int64]$ntMod.ImageBase
+
+    # Invoke, Ring 3 <> Ring 0
+    <#
+    # -- ntdll Test: ntdll!NtQuerySystemTime (JMP trampoline - RtlQuerySystemTime - reads KUSER_SHARED_DATA usermode 0x7FFE0014)
+    $fnArgs  = ([Marshal]::AllocHGlobal(8)), 0L
+    Invoke-NtCall -Dll ntdll.dll -Function NtQuerySystemTime -Values $fnArgs | Out-Null
+    [DateTime]::FromFileTimeUtc([Marshal]::ReadInt64($fnArgs[0]))
+
+    # -- ntdll Test: ntdll!RtlQuerySystemTime (direct call, skips JMP trampoline - reads KUSER_SHARED_DATA usermode 0x7FFE0014)
+    Start-Sleep -Seconds 1
+    Invoke-NtCall -Dll ntdll.dll -Function RtlQuerySystemTime -Values $fnArgs | Out-Null
+    [DateTime]::FromFileTimeUtc([Marshal]::ReadInt64($fnArgs[0]))
+
+    # -- ntdll Test: NtQuerySystemInformation class 3 (SystemTimeOfDayInformation - real syscall, returns time in struct at offset 0)
+    Start-Sleep -Seconds 1
+    $buf = [Marshal]::AllocHGlobal(48)
+    Invoke-NtCall -Dll ntdll.dll -Function NtQuerySystemInformation -Values @(3, $buf.ToInt64(), 48, 0) | Out-Null
+    [DateTime]::FromFileTimeUtc([Marshal]::ReadInt64($buf))
+    [Marshal]::FreeHGlobal($buf)
+
+    # -- syscall Test: Raw syscall instruction (mov r10,rcx / mov eax,0x5A / syscall - traps to kernel NtQuerySystemTime)
+    Start-Sleep -Seconds 1
+    Invoke-Syscall -Handle $hFile -Name NtQuerySystemTime -Values $fnArgs | Out-Null
+    [DateTime]::FromFileTimeUtc([Marshal]::ReadInt64($fnArgs[0]))
+
+    # -- Ring 0 test: Kernel NtQuerySystemTime via driver IOCTL (ring 0, probes buffer, reads KUSER_SHARED_DATA kernel VA)
+    Start-Sleep -Seconds 1
+    $RVA = Resolve-SymbolRva -FunctionName NtQuerySystemTime
+    Invoke-KernelFunctionAtVa -Handle $hFile ($ntBase + $RVA) -Args $fnArgs | Out-Null
+    [DateTime]::FromFileTimeUtc([Marshal]::ReadInt64($fnArgs[0]))
+
+    # -- Ring 0 test: Kernel KeQuerySystemTimeUnsafe via driver IOCTL (ring 0, one instruction: mov rax,[0xFFFFF78000000014])
+    Start-Sleep -Seconds 1
+    $RVA = Resolve-SymbolRva -FunctionName KeQuerySystemTimeUnsafe
+    $RET = Invoke-KernelFunctionAtVa -Handle $hFile ($ntBase + $RVA)
+    [DateTime]::FromFileTimeUtc($RET.ReturnValue)
+
+    # -- KUSER_SHARED_DATA Ring-3: Direct usermode read of KUSER_SHARED_DATA.SystemTime (Marshal::ReadInt64 at 0x7FFE0014, no function call)
+    Start-Sleep -Seconds 1
+    [DateTime]::FromFileTimeUtc(
+        ([Marshal]::ReadInt64([IntPtr](0x7FFE0000+0x014))))
+
+    # -- KUSER_SHARED_DATA Ring-3 via Ring-0: Driver Read-ProcessMemory at usermode VA 0x7FFE0014 (ring 0 reads ring 3 mapping of same physical page)
+    Start-Sleep -Seconds 1
+    $Ret = Read-ProcessMemory -Handle $hFile -ProcessId $PID -TargetAddress (0x7FFE0000+0x014) -Size 8
+    [DateTime]::FromFileTimeUtc(
+       ([BitConverter]::ToInt64($Ret.Bytes, 0)))
+
+    # -- KUSER_SHARED_DATA Ring-0: Driver Invoke-VARead at kernel VA 0xFFFFF78000000014 (ring 0 reads kernel-side mapping of same physical page)
+    Start-Sleep -Seconds 1
+    [DateTime]::FromFileTimeUtc(
+        (Invoke-VARead -Handle $hFile -VA (0xFFFFF78000000000+0x014) -AsLong))
+
+    # -- KUSER_SHARED_DATA Ring-0: Physical memory read (VA-PA translation then raw DIMM read via MmCopyMemory, deepest possible layer)
+    Start-Sleep -Seconds 1
+    $PA  = Resolve-VaToPa -Handle $hFile -Va (0xFFFFF78000000000+0x014)
+    $Ret = Read-PhysicalMemory  -Handle $hFile -PhysicalAddress $PA -Size 8 -CacheType Cached -UseMmCopyMemory $true
+    [DateTime]::FromFileTimeUtc(
+       ([BitConverter]::ToInt64($Ret.Bytes, 0)))
+    #>
 
     # Resolve-SymbolRva -FunctionName MiAllocateVirtualMemory
     # Resolve-SymbolName -Rva 6781248

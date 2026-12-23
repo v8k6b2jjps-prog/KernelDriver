@@ -207,6 +207,7 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 |:--|:--|
 | `Set-IntPtr` | (Internal) Marshals typed scalar fields into an unmanaged memory buffer (`IntPtr`) for `UNICODE_STRING`, `ANSI_STRING`, `OBJECT_ATTRIBUTES`, and `CLIENT_ID` structs |
 | `Invoke-NtCall` | Dynamically resolves DLL exports via `LdrGetDllHandle` / `LdrGetProcedureAddress` (or symbol RVA fallback) and invokes them via `StdCall` delegates with typed integer returns |
+| `Invoke-Syscall` | Resolves the SSN (system service number) for a native export and executes a direct `syscall` (or driver-backed syscall stub) with pointer-sized arguments |
 
 **Supported Signers:** `None` · `Authenticode` · `CodeGen` · `Antimalware` · `Lsa` · `Windows` · `WinTcb` · `WinSystem` · `App`
 
@@ -282,6 +283,66 @@ try {
 
     $ntMod  = Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe'
     $ntBase = [Int64]$ntMod.ImageBase
+
+    # Invoke, Ring 3 <> Ring 0
+    <#
+    # -- ntdll Test: ntdll!NtQuerySystemTime (JMP trampoline - RtlQuerySystemTime - reads KUSER_SHARED_DATA usermode 0x7FFE0014)
+    $fnArgs  = ([Marshal]::AllocHGlobal(8)), 0L
+    Invoke-NtCall -Dll ntdll.dll -Function NtQuerySystemTime -Values $fnArgs | Out-Null
+    [DateTime]::FromFileTimeUtc([Marshal]::ReadInt64($fnArgs[0]))
+
+    # -- ntdll Test: ntdll!RtlQuerySystemTime (direct call, skips JMP trampoline - reads KUSER_SHARED_DATA usermode 0x7FFE0014)
+    Start-Sleep -Seconds 1
+    Invoke-NtCall -Dll ntdll.dll -Function RtlQuerySystemTime -Values $fnArgs | Out-Null
+    [DateTime]::FromFileTimeUtc([Marshal]::ReadInt64($fnArgs[0]))
+
+    # -- ntdll Test: NtQuerySystemInformation class 3 (SystemTimeOfDayInformation - real syscall, returns time in struct at offset 0)
+    Start-Sleep -Seconds 1
+    $buf = [Marshal]::AllocHGlobal(48)
+    Invoke-NtCall -Dll ntdll.dll -Function NtQuerySystemInformation -Values @(3, $buf.ToInt64(), 48, 0) | Out-Null
+    [DateTime]::FromFileTimeUtc([Marshal]::ReadInt64($buf))
+    [Marshal]::FreeHGlobal($buf)
+
+    # -- syscall Test: Raw syscall instruction (mov r10,rcx / mov eax,0x5A / syscall - traps to kernel NtQuerySystemTime)
+    Start-Sleep -Seconds 1
+    Invoke-Syscall -Handle $hFile -Name NtQuerySystemTime -Values $fnArgs | Out-Null
+    [DateTime]::FromFileTimeUtc([Marshal]::ReadInt64($fnArgs[0]))
+
+    # -- Ring 0 test: Kernel NtQuerySystemTime via driver IOCTL (ring 0, probes buffer, reads KUSER_SHARED_DATA kernel VA)
+    Start-Sleep -Seconds 1
+    $RVA = Resolve-SymbolRva -FunctionName NtQuerySystemTime
+    Invoke-KernelFunctionAtVa -Handle $hFile ($ntBase + $RVA) -Args $fnArgs | Out-Null
+    [DateTime]::FromFileTimeUtc([Marshal]::ReadInt64($fnArgs[0]))
+
+    # -- Ring 0 test: Kernel KeQuerySystemTimeUnsafe via driver IOCTL (ring 0, one instruction: mov rax,[0xFFFFF78000000014])
+    Start-Sleep -Seconds 1
+    $RVA = Resolve-SymbolRva -FunctionName KeQuerySystemTimeUnsafe
+    $RET = Invoke-KernelFunctionAtVa -Handle $hFile ($ntBase + $RVA)
+    [DateTime]::FromFileTimeUtc($RET.ReturnValue)
+
+    # -- KUSER_SHARED_DATA Ring-3: Direct usermode read of KUSER_SHARED_DATA.SystemTime (Marshal::ReadInt64 at 0x7FFE0014, no function call)
+    Start-Sleep -Seconds 1
+    [DateTime]::FromFileTimeUtc(
+        ([Marshal]::ReadInt64([IntPtr](0x7FFE0000+0x014))))
+
+    # -- KUSER_SHARED_DATA Ring-3 via Ring-0: Driver Read-ProcessMemory at usermode VA 0x7FFE0014 (ring 0 reads ring 3 mapping of same physical page)
+    Start-Sleep -Seconds 1
+    $Ret = Read-ProcessMemory -Handle $hFile -ProcessId $PID -TargetAddress (0x7FFE0000+0x014) -Size 8
+    [DateTime]::FromFileTimeUtc(
+       ([BitConverter]::ToInt64($Ret.Bytes, 0)))
+
+    # -- KUSER_SHARED_DATA Ring-0: Driver Invoke-VARead at kernel VA 0xFFFFF78000000014 (ring 0 reads kernel-side mapping of same physical page)
+    Start-Sleep -Seconds 1
+    [DateTime]::FromFileTimeUtc(
+        (Invoke-VARead -Handle $hFile -VA (0xFFFFF78000000000+0x014) -AsLong))
+
+    # -- KUSER_SHARED_DATA Ring-0: Physical memory read (VA-PA translation then raw DIMM read via MmCopyMemory, deepest possible layer)
+    Start-Sleep -Seconds 1
+    $PA  = Resolve-VaToPa -Handle $hFile -Va (0xFFFFF78000000000+0x014)
+    $Ret = Read-PhysicalMemory  -Handle $hFile -PhysicalAddress $PA -Size 8 -CacheType Cached -UseMmCopyMemory $true
+    [DateTime]::FromFileTimeUtc(
+       ([BitConverter]::ToInt64($Ret.Bytes, 0)))
+    #>
 
     # Resolve-SymbolRva -FunctionName MiAllocateVirtualMemory
     # Resolve-SymbolName -Rva 6781248
