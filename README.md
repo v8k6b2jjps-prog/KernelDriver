@@ -114,6 +114,8 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 - **APC injection:** arbitrary kernel function execution in a target thread via KAPC
 - **Kernel Timers:** enumeration and cancellation of per-processor DPC timers with DeferredRoutine → module resolution
 - **Nt Call:** dynamic LdrGetDllHandle / LdrGetProcedureAddress or symbol RVA resolution with StdCall delegate invocation (Invoke-NtCall) and typed integer returns.
+- **Unhooking:** scan or restore hooked `ntdll.dll` syscall stubs in any process via physical-memory patching (160+ Nt functions)
+- **PDB Symbols:** PE CodeView parsing, PDB download from Microsoft Symbol Server, symbol RVA/name resolution, and struct/type field enumeration via `dbghelp.dll`
 
 ### Process, Token & Protection
 
@@ -126,6 +128,12 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 | `Get-ProcessProtection` | Read current protection — returns Signer name, Type (`None` / `PPL` / `PP`), raw byte |
 | `Set-ProcessProtection` | Write new protection — ValidateSet tab-completion for Signer and Type, blocks PID ≤ 4 |
 | `Set-ProcessToken` | Copies process token from `-SourcePid` to `-TargetPid` |
+
+### Unhooking & Integrity
+
+| Function | Description |
+|:--|:--|
+| `Invoke-UnhookProcess` | Scans or restores hooked `ntdll.dll` exports in a target process by comparing in-memory bytes against clean on-disk copies. Elevates to `PP WinTcb` for read access, resolves each function via `Resolve-ExportAddress`, diffs via `Read-ProcessMemory`, and patches via physical-memory write (`Resolve-PageTableWalk` + `Write-PhysicalMemory`). Supports `-ScanOnly` mode and covers 160+ Nt functions across process, thread, memory, section, file, registry, token, debug, ALPC, job, timer, and driver categories |
 
 ### Driver Mapping & Kernel Callbacks
 
@@ -165,6 +173,8 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 | `Resolve-VaToModule` | Maps a kernel virtual address to its owning module name using `Get-KernelModuleList` |
 | `Resolve-ExportAddress` | Parses a PE file on disk to resolve an exported function's RVA, file offset, static base, and raw bytes |
 | `Resolve-SymbolRva` | Extracts CodeView (`RSDS`) info from a PE, downloads the PDB from Microsoft's symbol server if missing, and resolves symbol RVAs via `dbghelp.dll` |
+| `Resolve-SymbolName` | Reverse of `Resolve-SymbolRva` -- resolves RVA or VA back to a symbol name via `SymFromAddr` using the same PE parse + PDB download core |
+| `Resolve-StructInfo` | Resolves a struct/type name from PDB via `SymGetTypeFromName` + `SymGetTypeInfo`, enumerates all fields with name, offset, size, type (recursive pointer/array/UDT/enum/typedef resolution), and bitfield position |
 | `Dump-FirmwareTables` | Scans/reads SMBIOS and ACPI tables from physical memory and decodes structured fields using `Fw` structs |
 | `Format-FirmwareTables` | Prints formatted SMBIOS and ACPI summaries and tables from `Dump-FirmwareTables` |
 
