@@ -22,6 +22,9 @@ catch {
         @('SymCleanup',                 'dbghelp.dll',  [bool],  @([IntPtr])),
         @('SymLoadModuleEx',            'dbghelp.dll', [UInt64], @([IntPtr], [IntPtr], [string], [string], [UInt64], [UInt32], [IntPtr], [UInt32])),
         @('SymFromName',                'dbghelp.dll', [bool],   @([IntPtr], [string], [IntPtr])),
+        @('SymFromAddr',                'dbghelp.dll', [bool],   @([IntPtr], [UInt64], [UInt64].MakeByRefType(), [IntPtr])),
+        @('SymGetTypeFromName',         'dbghelp.dll', [bool],   @([IntPtr], [UInt64], [string], [IntPtr])),
+        @('SymGetTypeInfo',             'dbghelp.dll', [bool],   @([IntPtr], [UInt64], [UInt32], [UInt32], [IntPtr])),
         @('VirtualAlloc',               'kernel32.dll', [IntPtr], @([IntPtr], [IntPtr], [UInt32], [UInt32])),
         @('VirtualFree',                'kernel32.dll', [bool],   @([IntPtr], [IntPtr], [UInt32])),
         @('NtAllocateVirtualMemory',    'ntdll.dll',    [Int32], @([IntPtr],[IntPtr].MakeByRefType(),[IntPtr],[IntPtr].MakeByRefType(),[Int32],[Int32])),
@@ -1099,6 +1102,517 @@ function Resolve-SymbolRva {
         return $val
     }
 
+    return $results
+}
+function Resolve-SymbolName {
+    param (
+        [string]  $BinaryPath     = "C:\Windows\System32\ntoskrnl.exe",
+        [long[]]  $Rva            = @(0x94C5C0),
+        [string]  $DownloadFolder = "C:\Symbols"
+    )
+
+    # Phase 1: Parse PE headers using [PE] structs
+    $bytes  = [System.IO.File]::ReadAllBytes($BinaryPath)
+    $pinned = [GCHandle]::Alloc($bytes, [GCHandleType]::Pinned)
+
+    try {
+        $pBase = $pinned.AddrOfPinnedObject()
+
+        $DOS = [Marshal]::PtrToStructure($pBase, [Type][PE+_IMAGE_DOS_HEADER])
+        $NT  = [Marshal]::PtrToStructure(
+            [IntPtr]($pBase.ToInt64() + $DOS.e_lfanew),
+            [Type][PE+_IMAGE_NT_HEADERS64]
+        )
+
+        $ImageBase    = $NT.OptionalHeader.ImageBase
+        $SizeOfImage  = $NT.OptionalHeader.SizeOfImage
+        $debugDirRVA  = $NT.OptionalHeader.DataDirectory[6].VirtualAddress
+        $debugDirSize = $NT.OptionalHeader.DataDirectory[6].Size
+
+        if ($debugDirRVA -eq 0) { throw "No debug directory in PE." }
+
+        # Build sections array + RVA-to-offset converter
+        $secBase  = $pBase.ToInt64() + $DOS.e_lfanew + [Marshal]::SizeOf([Type][PE+_IMAGE_NT_HEADERS64])
+        $secSize  = [Marshal]::SizeOf([Type][PE+_IMAGE_SECTION_HEADER])
+        $Sections = @(0..($NT.FileHeader.NumberOfSections - 1) | % {
+            [Marshal]::PtrToStructure([IntPtr]($secBase + ($_ * $secSize)), [Type][PE+_IMAGE_SECTION_HEADER])
+        })
+
+        $RvaToOffset = {
+            param([uint32]$Rva)
+            foreach ($s in $Sections) {
+                if ($Rva -ge $s.VirtualAddress -and $Rva -lt ($s.VirtualAddress + $s.SizeOfRawData)) {
+                    return $Rva - $s.VirtualAddress + $s.PointerToRawData
+                }
+            }
+            throw "RVA 0x$($Rva.ToString('X')) not found in any section."
+        }
+
+        # Walk debug directory entries looking for IMAGE_DEBUG_TYPE_CODEVIEW (2)
+        $debugDirFileOffset = & $RvaToOffset $debugDirRVA
+
+        $pdbName = $null
+        $pdbGuid = $null
+        $pdbAge  = 0
+        $dbgEntrySize = [Marshal]::SizeOf([Type][PE+_IMAGE_DEBUG_DIRECTORY])
+        $numEntries   = [int]($debugDirSize / $dbgEntrySize)
+
+        for ($i = 0; $i -lt $numEntries; $i++) {
+            $dbg = [Marshal]::PtrToStructure(
+                [IntPtr]($pBase.ToInt64() + $debugDirFileOffset + ($i * $dbgEntrySize)),
+                [Type][PE+_IMAGE_DEBUG_DIRECTORY]
+            )
+
+            if ($dbg.Type -ne 2) { continue }  # Not CodeView
+
+            # Read RSDS signature at PointerToRawData
+            $pRsds = [IntPtr]($pBase.ToInt64() + $dbg.PointerToRawData)
+            $sig = [Marshal]::PtrToStringAnsi($pRsds, 4)
+
+            if ($sig -ne 'RSDS') { continue }
+
+            # RSDS layout: 4-byte sig | 16-byte GUID | 4-byte Age | null-terminated PDB name
+            $guidBytes = [byte[]]::new(16)
+            [Marshal]::Copy([IntPtr]($pRsds.ToInt64() + 4), $guidBytes, 0, 16)
+            $pdbGuid = (New-Object Guid (, $guidBytes)).ToString("N").ToUpper()
+            $pdbAge  = [uint32][Marshal]::ReadInt32($pRsds, 20)
+
+            $pdbName = Split-Path ([Marshal]::PtrToStringAnsi([IntPtr]($pRsds.ToInt64() + 24))) -Leaf
+            break
+        }
+
+        if (-not $pdbName) { throw "RSDS CodeView record not found in debug directory." }
+
+    } finally {
+        $pinned.Free()
+    }
+
+    # Phase 2: Download PDB if missing
+    $destination = Join-Path $DownloadFolder "$pdbName\$pdbGuid$pdbAge\$pdbName"
+    if (-not (Test-Path $destination)) {
+        Write-Warning "PDB missing locally. Downloading..."
+        New-Item -ItemType Directory -Path (Split-Path $destination) -Force | Out-Null
+        $url = "https://msdl.microsoft.com/download/symbols/$pdbName/$pdbGuid$pdbAge/$pdbName"
+        Invoke-WebRequest -Uri $url -OutFile $destination -UserAgent "Microsoft-Symbol-Server/10.0.0.0"
+    }
+
+    # Phase 3: Resolve RVA to Name via SymFromAddr
+    $hPseudo = [IntPtr]::new(0xDEAD0000 + (Get-Random -Max 0xFFFF))
+
+    $SIZEOF_SYMBOL_INFO = 88    # sizeof(SYMBOL_INFOW) without Name buffer
+    $MAX_SYM_NAME       = 2000  # max symbol name length (in wchars)
+    $BufferSize          = $SIZEOF_SYMBOL_INFO + ($MAX_SYM_NAME * 2)  # wide chars = 2 bytes each
+
+    $PdbDir = Split-Path $destination
+    [void]$KHNtApi::SymInitialize($hPseudo, $PdbDir, $false)
+
+    try {
+        $modBase = $KHNtApi::SymLoadModuleEx(
+            $hPseudo, [IntPtr]::Zero, $destination, $null,
+            $ImageBase, $SizeOfImage, [IntPtr]::Zero, [uint32]0
+        )
+        if ($modBase -eq 0) { throw "Failed to load module in dbghelp." }
+
+        $pSymbolInfo = Set-IntPtr -Size $BufferSize -InitialValue $SIZEOF_SYMBOL_INFO
+        [Marshal]::WriteInt32($pSymbolInfo, 80, $MAX_SYM_NAME)  # MaxNameLen at offset 0x50
+
+        $results = @{}
+
+        foreach ($r in $Rva) {
+            # Convert RVA to absolute VA (ImageBase + RVA)
+            [uint64]$absAddr = [uint64]$ImageBase + [uint64]$r
+
+            # Reset SizeOfStruct + MaxNameLen for each call
+            [Marshal]::WriteInt32($pSymbolInfo, 0, $SIZEOF_SYMBOL_INFO)
+            [Marshal]::WriteInt32($pSymbolInfo, 80, $MAX_SYM_NAME)
+
+            [uint64]$displacement = 0
+            $matched = $KHNtApi::SymFromAddr($hPseudo, $absAddr, [ref]$displacement, $pSymbolInfo)
+
+            if ($matched) {
+                # Read NameLen at offset 0x4C (76) - in wchars for W version
+                $nameLen = [Marshal]::ReadInt32($pSymbolInfo, 76)
+                # Name starts at offset 0x54 (84) - UTF-16 since .NET calls SymFromAddrW
+                $name = [Marshal]::PtrToStringUni([IntPtr]($pSymbolInfo.ToInt64() + 84), $nameLen)
+
+                $results["0x$($r.ToString('X'))"] = [PSCustomObject]@{
+                    RVA          = "0x$($r.ToString('X'))"
+                    Name         = $name
+                    Displacement = $displacement
+                }
+            } else {
+                Write-Warning "No symbol found at RVA 0x$($r.ToString('X'))"
+                $results["0x$($r.ToString('X'))"] = $null
+            }
+        }
+
+        Release-IntPtr -handle $pSymbolInfo -Method HGlobal
+
+    } finally {
+        [void]$KHNtApi::SymCleanup($hPseudo)
+    }
+
+    # Return
+    if ($Rva.Count -eq 1) {
+        $key = "0x$($Rva[0].ToString('X'))"
+        $val = $results[$key]
+        if ($null -eq $val) { throw "No symbol at RVA $key" }
+        return $val
+    }
+
+    return $results
+}
+function Resolve-StructInfo {
+    param (
+        [string]  $BinaryPath     = "C:\Windows\System32\ntoskrnl.exe",
+        [string[]]$TypeName       = @("_EPROCESS"),
+        [string]  $DownloadFolder = "C:\Symbols"
+    )
+
+    # -- Phase 1: Parse PE headers --
+    $bytes  = [System.IO.File]::ReadAllBytes($BinaryPath)
+    $pinned = [GCHandle]::Alloc($bytes, [GCHandleType]::Pinned)
+
+    try {
+        $pBase = $pinned.AddrOfPinnedObject()
+
+        $DOS = [Marshal]::PtrToStructure($pBase, [Type][PE+_IMAGE_DOS_HEADER])
+        $NT  = [Marshal]::PtrToStructure(
+            [IntPtr]($pBase.ToInt64() + $DOS.e_lfanew),
+            [Type][PE+_IMAGE_NT_HEADERS64]
+        )
+
+        $ImageBase    = $NT.OptionalHeader.ImageBase
+        $SizeOfImage  = $NT.OptionalHeader.SizeOfImage
+        $debugDirRVA  = $NT.OptionalHeader.DataDirectory[6].VirtualAddress
+        $debugDirSize = $NT.OptionalHeader.DataDirectory[6].Size
+
+        if ($debugDirRVA -eq 0) { throw "No debug directory in PE." }
+
+        # Build sections array + RVA-to-offset converter
+        $secBase  = $pBase.ToInt64() + $DOS.e_lfanew + [Marshal]::SizeOf([Type][PE+_IMAGE_NT_HEADERS64])
+        $secSize  = [Marshal]::SizeOf([Type][PE+_IMAGE_SECTION_HEADER])
+        $Sections = @(0..($NT.FileHeader.NumberOfSections - 1) | % {
+            [Marshal]::PtrToStructure([IntPtr]($secBase + ($_ * $secSize)), [Type][PE+_IMAGE_SECTION_HEADER])
+        })
+
+        $RvaToOffset = {
+            param([uint32]$Rva)
+            foreach ($s in $Sections) {
+                if ($Rva -ge $s.VirtualAddress -and $Rva -lt ($s.VirtualAddress + $s.SizeOfRawData)) {
+                    return $Rva - $s.VirtualAddress + $s.PointerToRawData
+                }
+            }
+            throw "RVA 0x$($Rva.ToString('X')) not found in any section."
+        }
+
+        # Walk debug directory for IMAGE_DEBUG_TYPE_CODEVIEW (2)
+        $debugDirFileOffset = & $RvaToOffset $debugDirRVA
+
+        $pdbName = $null
+        $pdbGuid = $null
+        $pdbAge  = 0
+        $dbgEntrySize = [Marshal]::SizeOf([Type][PE+_IMAGE_DEBUG_DIRECTORY])
+        $numEntries   = [int]($debugDirSize / $dbgEntrySize)
+
+        for ($i = 0; $i -lt $numEntries; $i++) {
+            $dbg = [Marshal]::PtrToStructure(
+                [IntPtr]($pBase.ToInt64() + $debugDirFileOffset + ($i * $dbgEntrySize)),
+                [Type][PE+_IMAGE_DEBUG_DIRECTORY]
+            )
+
+            if ($dbg.Type -ne 2) { continue }
+
+            $pRsds = [IntPtr]($pBase.ToInt64() + $dbg.PointerToRawData)
+            $sig = [Marshal]::PtrToStringAnsi($pRsds, 4)
+
+            if ($sig -ne 'RSDS') { continue }
+
+            $guidBytes = [byte[]]::new(16)
+            [Marshal]::Copy([IntPtr]($pRsds.ToInt64() + 4), $guidBytes, 0, 16)
+            $pdbGuid = (New-Object Guid (, $guidBytes)).ToString("N").ToUpper()
+            $pdbAge  = [uint32][Marshal]::ReadInt32($pRsds, 20)
+
+            $pdbName = Split-Path ([Marshal]::PtrToStringAnsi([IntPtr]($pRsds.ToInt64() + 24))) -Leaf
+            break
+        }
+
+        if (-not $pdbName) { throw "RSDS CodeView record not found in debug directory." }
+
+    } finally {
+        $pinned.Free()
+    }
+
+    # -- Phase 2: Download PDB if missing --
+    $destination = Join-Path $DownloadFolder "$pdbName\$pdbGuid$pdbAge\$pdbName"
+    if (-not (Test-Path $destination)) {
+        Write-Warning "PDB missing locally. Downloading..."
+        New-Item -ItemType Directory -Path (Split-Path $destination) -Force | Out-Null
+        $url = "https://msdl.microsoft.com/download/symbols/$pdbName/$pdbGuid$pdbAge/$pdbName"
+        Invoke-WebRequest -Uri $url -OutFile $destination -UserAgent "Microsoft-Symbol-Server/10.0.0.0"
+    }
+
+    # -- Phase 3: Resolve struct / type info via dbghelp --
+    $hPseudo = [IntPtr]::new(0xDEAD0000 + (Get-Random -Max 0xFFFF))
+
+    $SIZEOF_SYMBOL_INFO = 88
+    $MAX_SYM_NAME       = 2000
+    $BufferSize          = $SIZEOF_SYMBOL_INFO + ($MAX_SYM_NAME * 2)
+
+    $PdbDir = Split-Path $destination
+    [void]$KHNtApi::SymInitialize($hPseudo, $PdbDir, $false)
+
+    try {
+        $modBase = $KHNtApi::SymLoadModuleEx(
+            $hPseudo, [IntPtr]::Zero, $destination, $null,
+            $ImageBase, $SizeOfImage, [IntPtr]::Zero, [uint32]0
+        )
+        if ($modBase -eq 0) { throw "Failed to load module in dbghelp." }
+
+        # -- IMAGEHLP_SYMBOL_TYPE_INFO enum --
+        $TI_GET_SYMTAG        = [uint32]0
+        $TI_GET_SYMNAME       = [uint32]1
+        $TI_GET_LENGTH        = [uint32]2
+        $TI_GET_TYPE          = [uint32]3
+        $TI_GET_BASETYPE      = [uint32]5
+        $TI_FINDCHILDREN      = [uint32]7
+        $TI_GET_OFFSET        = [uint32]10
+        $TI_GET_COUNT         = [uint32]12
+        $TI_GET_CHILDRENCOUNT = [uint32]13
+        $TI_GET_BITPOSITION   = [uint32]14
+
+        # -- SymTag constants --
+        $SymTagData         = 7
+        $SymTagUDT          = 11
+        $SymTagEnum         = 12
+        $SymTagFunctionType = 13
+        $SymTagPointerType  = 14
+        $SymTagArrayType    = 15
+        $SymTagBaseType     = 16
+        $SymTagTypedef      = 17
+
+        # -- BasicType -> friendly name --
+        $script:btMap = @{
+            0  = 'NoType'
+            1  = 'VOID'
+            2  = 'CHAR'
+            3  = 'WCHAR'
+            6  = 'INT'
+            7  = 'UINT'
+            8  = 'FLOAT'
+            10 = 'BOOL'
+            13 = 'LONG'
+            14 = 'ULONG'
+            25 = 'CURRENCY'
+            31 = 'HRESULT'
+        }
+
+        # -- Helper: read a DWORD via SymGetTypeInfo --
+        function Get-TypeInfoDword {
+            param([uint64]$mod, [uint32]$typeId, [uint32]$what)
+            $p = [Marshal]::AllocHGlobal(4)
+            try {
+                if ($KHNtApi::SymGetTypeInfo($hPseudo, $mod, $typeId, $what, $p)) {
+                    return [uint32][Marshal]::ReadInt32($p)
+                }
+                return $null
+            } finally { [Marshal]::FreeHGlobal($p) }
+        }
+
+        # -- Helper: read a ULONG64 via SymGetTypeInfo --
+        function Get-TypeInfoQword {
+            param([uint64]$mod, [uint32]$typeId, [uint32]$what)
+            $p = [Marshal]::AllocHGlobal(8)
+            try {
+                if ($KHNtApi::SymGetTypeInfo($hPseudo, $mod, $typeId, $what, $p)) {
+                    return [uint64][BitConverter]::ToUInt64([BitConverter]::GetBytes([Marshal]::ReadInt64($p)), 0)
+                }
+                return $null
+            } finally { [Marshal]::FreeHGlobal($p) }
+        }
+
+        # -- Helper: read a type name (WCHAR*) via TI_GET_SYMNAME --
+        function Get-TypeInfoName {
+            param([uint64]$mod, [uint32]$typeId)
+            $pp = [Marshal]::AllocHGlobal([IntPtr]::Size)
+            try {
+                if ($KHNtApi::SymGetTypeInfo($hPseudo, $mod, $typeId, $TI_GET_SYMNAME, $pp)) {
+                    $namePtr = [Marshal]::ReadIntPtr($pp)
+                    $name    = [Marshal]::PtrToStringUni($namePtr)
+                    [Marshal]::FreeHGlobal($namePtr)   # LocalFree via HGlobal
+                    return $name
+                }
+                return $null
+            } finally { [Marshal]::FreeHGlobal($pp) }
+        }
+
+        # -- Helper: resolve type-index -> human-readable type string --
+        function Resolve-TypeName {
+            param([uint64]$mod, [uint32]$typeId, [int]$depth = 0)
+            if ($depth -gt 10) { return "..." }
+
+            $tag = Get-TypeInfoDword $mod $typeId $TI_GET_SYMTAG
+            if ($null -eq $tag) { return "?" }
+
+            switch ([int]$tag) {
+
+                # -- Base type (CHAR, INT, ULONG, VOID, ...) --
+                $SymTagBaseType {
+                    $bt  = Get-TypeInfoDword $mod $typeId $TI_GET_BASETYPE
+                    $len = Get-TypeInfoQword $mod $typeId $TI_GET_LENGTH
+                    $n   = if ($script:btMap.ContainsKey([int]$bt)) { $script:btMap[[int]$bt] } else { "bt$bt" }
+                    if ($null -ne $len) { return "$n ($($len)B)" }
+                    return $n
+                }
+
+                # -- Pointer --
+                $SymTagPointerType {
+                    $inner = Get-TypeInfoDword $mod $typeId $TI_GET_TYPE
+                    if ($null -ne $inner) {
+                        $innerName = Resolve-TypeName $mod $inner ($depth + 1)
+                        return "PTR -> $innerName"
+                    }
+                    return "PTR"
+                }
+
+                # -- Array --
+                $SymTagArrayType {
+                    $inner = Get-TypeInfoDword $mod $typeId $TI_GET_TYPE
+                    $count = Get-TypeInfoDword $mod $typeId $TI_GET_COUNT
+                    $innerName = if ($null -ne $inner) { Resolve-TypeName $mod $inner ($depth + 1) } else { "?" }
+                    return "$innerName[$count]"
+                }
+
+                # -- UDT / Enum / Typedef -> return its name --
+                { $_ -eq $SymTagUDT -or $_ -eq $SymTagEnum -or $_ -eq $SymTagTypedef } {
+                    $name = Get-TypeInfoName $mod $typeId
+                    if ($name) { return $name }
+                    # Typedef: resolve the underlying type
+                    if ($_ -eq $SymTagTypedef) {
+                        $inner = Get-TypeInfoDword $mod $typeId $TI_GET_TYPE
+                        if ($null -ne $inner) { return Resolve-TypeName $mod $inner ($depth + 1) }
+                    }
+                    return "UDT/Enum"
+                }
+
+                # -- Function type --
+                $SymTagFunctionType { return "FUNCTION" }
+
+                # -- Fallback --
+                default { return "Tag$tag" }
+            }
+        }
+
+        # -- Allocate SYMBOL_INFO buffer --
+        $pSymbolInfo = Set-IntPtr -Size $BufferSize -InitialValue $SIZEOF_SYMBOL_INFO
+        [Marshal]::WriteInt32($pSymbolInfo, 80, $MAX_SYM_NAME)   # MaxNameLen at offset 0x50
+
+        $results = @()
+
+        foreach ($name in $TypeName) {
+
+            # Try the name as given, then with/without '_' prefix
+            $tryNames = @($name)
+            if ($name.StartsWith('_')) {
+                $tryNames += $name.Substring(1)
+            } else {
+                $tryNames += "_$name"
+            }
+
+            $found = $false
+
+            foreach ($tryName in $tryNames) {
+                # Reset SYMBOL_INFO header for each attempt
+                [Marshal]::WriteInt32($pSymbolInfo, 0, $SIZEOF_SYMBOL_INFO)
+                [Marshal]::WriteInt32($pSymbolInfo, 80, $MAX_SYM_NAME)
+
+                if (-not $KHNtApi::SymGetTypeFromName($hPseudo, $modBase, $tryName, $pSymbolInfo)) {
+                    continue
+                }
+
+                $found = $true
+                $typeIndex = [uint32][Marshal]::ReadInt32($pSymbolInfo, 4)   # TypeIndex at offset 4
+
+                # Struct total size
+                $structSize = Get-TypeInfoQword $modBase $typeIndex $TI_GET_LENGTH
+
+                # Children count
+                $childCount = Get-TypeInfoDword $modBase $typeIndex $TI_GET_CHILDRENCOUNT
+                if ($null -eq $childCount) { $childCount = 0 }
+
+                # -- Enumerate children via TI_FINDCHILDREN_PARAMS --
+                #   struct { ULONG Count; ULONG Start; ULONG ChildId[Count]; }
+                $fcSize = 8 + (4 * [Math]::Max($childCount, 1))
+                $pFC    = [Marshal]::AllocHGlobal($fcSize)
+                [Marshal]::WriteInt32($pFC, 0, $childCount)   # Count
+                [Marshal]::WriteInt32($pFC, 4, 0)             # Start
+
+                $fields = [System.Collections.Generic.List[PSCustomObject]]::new()
+
+                try {
+                    if ($childCount -gt 0 -and
+                        $KHNtApi::SymGetTypeInfo($hPseudo, $modBase, $typeIndex, $TI_FINDCHILDREN, $pFC)) {
+
+                        for ($ci = 0; $ci -lt $childCount; $ci++) {
+                            $childId = [uint32][Marshal]::ReadInt32($pFC, 8 + ($ci * 4))
+
+                            # Field name
+                            $fieldName = Get-TypeInfoName $modBase $childId
+                            if (-not $fieldName) { $fieldName = "field_$ci" }
+
+                            # Offset inside the struct
+                            $offset = Get-TypeInfoDword $modBase $childId $TI_GET_OFFSET
+
+                            # Bit position (for bitfields; $null when not a bitfield)
+                            $bitPos = Get-TypeInfoDword $modBase $childId $TI_GET_BITPOSITION
+
+                            # Field's type index -> resolve name and size
+                            $fieldTypeIdx = Get-TypeInfoDword $modBase $childId $TI_GET_TYPE
+                            $typeName  = "?"
+                            $fieldSize = $null
+
+                            if ($null -ne $fieldTypeIdx) {
+                                $typeName  = [string](Resolve-TypeName $modBase $fieldTypeIdx 0)
+                                $fieldSize = Get-TypeInfoQword $modBase $fieldTypeIdx $TI_GET_LENGTH
+                            }
+
+                            $field = [PSCustomObject]@{
+                                Name   = [string]$fieldName
+                                Offset = [string]$(if ($null -ne $offset) { "0x$($offset.ToString('X'))" } else { "?" })
+                                Size   = $fieldSize
+                                Type   = [string]$typeName
+                                BitPos = $(if ($null -ne $bitPos) { $bitPos } else { $null })
+                            }
+
+                            $fields.Add($field)
+                        }
+                    }
+                } finally {
+                    [Marshal]::FreeHGlobal($pFC)
+                }
+
+                # Print struct header as info
+                Write-Host ""
+                Write-Host "  $tryName   Size: 0x$($structSize.ToString('X')) ($structSize bytes)   Fields: $childCount" -ForegroundColor Cyan
+                Write-Host ""
+
+                $results += $fields
+
+                break   # found -- stop trying variants
+            }
+
+            if (-not $found) {
+                Write-Warning "Type not found: $name  (tried: $($tryNames -join ', '))"
+            }
+        }
+
+        Release-IntPtr -handle $pSymbolInfo -Method HGlobal
+
+    } finally {
+        [void]$KHNtApi::SymCleanup($hPseudo)
+    }
+
+    # -- Return fields directly --
     return $results
 }
 function Format-HexView {
@@ -3403,6 +3917,309 @@ function Set-ProcessToken {
     $Results = Write-KernelVaMemory -Handle $Handle -TargetVA ($Eproc + $tokenOffset) -Bytes $tokenBytes
     $Results.Status.Success
 }
+
+# UnHook
+function Invoke-UnhookProcess {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory=$false)]
+        [IntPtr]$Handle,
+
+        [Parameter(Mandatory=$false)]
+        [int]$ProcessId = $PID,
+
+        [Parameter(Mandatory=$false)]
+        [string[]]$FunctionList,
+
+        [Parameter(Mandatory=$false)]
+        [switch]$ScanOnly
+    )
+
+    $defaultFunctions = @(
+        # --- Process ---
+        'NtOpenProcess'
+        'NtCreateProcess'
+        'NtCreateProcessEx'
+        'NtSuspendProcess'
+        'NtResumeProcess'
+        'NtTerminateProcess'
+        'NtQueryInformationProcess'
+        'NtSetInformationProcess'
+        'NtGetNextProcess'
+
+        # --- Thread ---
+        'NtOpenThread'
+        'NtCreateThread'
+        'NtCreateThreadEx'
+        'NtSuspendThread'
+        'NtResumeThread'
+        'NtTerminateThread'
+        'NtSetContextThread'
+        'NtGetContextThread'
+        'NtQueryInformationThread'
+        'NtSetInformationThread'
+        'NtAlertResumeThread'
+
+        # --- Memory ---
+        'NtAllocateVirtualMemory'
+        'NtFreeVirtualMemory'
+        'NtReadVirtualMemory'
+        'NtWriteVirtualMemory'
+        'NtProtectVirtualMemory'
+        'NtQueryVirtualMemory'
+        'NtAllocateVirtualMemoryEx'
+        'NtLockVirtualMemory'
+        'NtUnlockVirtualMemory'
+
+        # --- Section / Mapping ---
+        'NtCreateSection'
+        'NtOpenSection'
+        'NtMapViewOfSection'
+        'NtUnmapViewOfSection'
+        'NtExtendSection'
+        'NtMapViewOfSectionEx'
+        'NtUnmapViewOfSectionEx'
+
+        # --- File / IO ---
+        'NtCreateFile'
+        'NtOpenFile'
+        'NtReadFile'
+        'NtWriteFile'
+        'NtDeleteFile'
+        'NtSetInformationFile'
+        'NtQueryInformationFile'
+        'NtQueryDirectoryFile'
+        'NtQueryDirectoryFileEx'
+        'NtDeviceIoControlFile'
+        'NtFsControlFile'
+        'NtCreateNamedPipeFile'
+        'NtCreateMailslotFile'
+
+        # --- Registry ---
+        'NtCreateKey'
+        'NtOpenKey'
+        'NtOpenKeyEx'
+        'NtSetValueKey'
+        'NtDeleteKey'
+        'NtDeleteValueKey'
+        'NtQueryKey'
+        'NtQueryValueKey'
+        'NtEnumerateKey'
+        'NtEnumerateValueKey'
+        'NtRenameKey'
+        'NtSaveKey'
+        'NtRestoreKey'
+        'NtLoadKey'
+        'NtUnloadKey'
+        'NtCreateKeyTransacted'
+        'NtOpenKeyTransacted'
+
+        # --- APC / Injection ---
+        'NtQueueApcThread'
+        'NtQueueApcThreadEx'
+        'NtQueueApcThreadEx2'
+
+        # --- Token / Security ---
+        'NtOpenProcessToken'
+        'NtOpenProcessTokenEx'
+        'NtOpenThreadToken'
+        'NtOpenThreadTokenEx'
+        'NtDuplicateToken'
+        'NtSetInformationToken'
+        'NtAdjustPrivilegesToken'
+        'NtAdjustGroupsToken'
+        'NtFilterToken'
+        'NtImpersonateAnonymousToken'
+        'NtCreateToken'
+
+        # --- Object / Handle ---
+        'NtDuplicateObject'
+        'NtClose'
+        'NtQueryObject'
+        'NtSetInformationObject'
+        'NtWaitForSingleObject'
+        'NtWaitForMultipleObjects'
+        'NtSignalAndWaitForSingleObject'
+
+        # --- System Info ---
+        'NtQuerySystemInformation'
+        'NtQuerySystemInformationEx'
+        'NtSetSystemInformation'
+        'NtSystemDebugControl'
+
+        # --- Debug ---
+        'NtDebugActiveProcess'
+        'NtRemoveProcessDebug'
+        'NtCreateDebugObject'
+        'NtDebugContinue'
+        'NtWaitForDebugEvent'
+        'NtSetInformationDebugObject'
+
+        # --- LPC / ALPC ---
+        'NtConnectPort'
+        'NtAlpcConnectPort'
+        'NtAlpcSendWaitReceivePort'
+        'NtAlpcCreatePort'
+        'NtSecureConnectPort'
+        'NtCreatePort'
+        'NtRequestWaitReplyPort'
+
+        # --- Job ---
+        'NtCreateJobObject'
+        'NtOpenJobObject'
+        'NtAssignProcessToJobObject'
+        'NtTerminateJobObject'
+
+        # --- Event / Semaphore / Mutant ---
+        'NtCreateEvent'
+        'NtCreateMutant'
+        'NtCreateSemaphore'
+        'NtOpenEvent'
+        'NtOpenMutant'
+        'NtOpenSemaphore'
+        'NtReleaseMutant'
+        'NtReleaseSemaphore'
+        'NtSetEvent'
+
+        # --- Timer ---
+        'NtCreateTimer'
+        'NtSetTimer'
+        'NtCreateTimer2'
+        'NtSetTimer2'
+
+        # --- Transaction ---
+        'NtCreateTransaction'
+        'NtCommitTransaction'
+        'NtRollbackTransaction'
+
+        # --- Misc privileged ---
+        'NtLoadDriver'
+        'NtUnloadDriver'
+        'NtRaiseHardError'
+        'NtShutdownSystem'
+        'NtSetSystemPowerState'
+        'NtTraceEvent'
+        'NtTraceControl'
+        'NtContinue'
+    )
+
+    $targets       = if ($FunctionList) { $FunctionList } else { $defaultFunctions }
+    $ownHandle     = $false
+    $hookedCount   = 0
+    $restoredCount = 0
+    $failedCount   = 0
+    $skippedCount  = 0
+    $results       = @()
+
+    if (-not $PSBoundParameters.ContainsKey('Handle') -or $Handle -eq [IntPtr]::Zero) {
+        $Handle    = Get-DriverHandle KernelHelper -LoadService
+        $ownHandle = $true
+    }
+
+    try {
+        Set-ProcessProtection -Handle $Handle -ProcessId $ProcessId -Signer WinTcb -Type PP -NoLog | Out-Null
+        $proc      = [System.Diagnostics.Process]::GetProcessById($ProcessId)
+        $ntdllMod  = $proc.Modules | Where-Object ModuleName -eq 'ntdll.dll'
+        if (-not $ntdllMod) { throw "ntdll.dll not found in PID $ProcessId" }
+        $ntdllBase = [int64]$ntdllMod.BaseAddress
+
+        Write-Host
+        Write-Host "  Unhook Process � PID $ProcessId | $($targets.Count) functions | Mode: $(if($ScanOnly){'Scan'} else{'Patch'})"
+        Write-Host "  $('-' * 65)"
+
+        foreach ($fn in $targets) {
+            # Resolve clean bytes from disk � skip if function doesn't exist on this OS version
+            try {
+                $clean = Resolve-ExportAddress -DllName ntdll.dll -FunctionName $fn
+            }
+            catch {
+                $skippedCount++
+                continue
+            }
+
+            $inMemoryVa = $ntdllBase + $clean.RVA
+            $liveBytes  = Read-ProcessMemory -Handle $Handle -ProcessId $ProcessId -TargetAddress $inMemoryVa -Size $clean.Bytes.Count
+
+            # Compare disk vs memory
+            $diffCount = 0
+            for ($i = 0; $i -lt $clean.Bytes.Count; $i++) {
+                if ($clean.Bytes[$i] -ne $liveBytes.Bytes[$i]) { $diffCount++ }
+            }
+
+            if ($diffCount -gt 0) {
+                $hookedCount++
+
+                if ($ScanOnly) {
+                    $hookPreview = ($liveBytes.Bytes[0..11] | ForEach-Object { '{0:X2}' -f $_ }) -join ' '
+                    Write-Host ("  [!] {0,-36} HOOKED  ({1} bytes)  [{2}]" -f $fn, $diffCount, $hookPreview)
+
+                    $results += [PSCustomObject]@{
+                        Function    = $fn
+                        Hooked      = $true
+                        DiffBytes   = $diffCount
+                        VA          = '0x{0:X}' -f $inMemoryVa
+                        Restored    = $false
+                        HookBytes   = ($liveBytes.Bytes[0..($clean.Bytes.Count - 1)])
+                        CleanBytes  = $clean.Bytes
+                    }
+
+                } else {
+
+                    $PA     = Resolve-PageTableWalk -Handle $Handle -VA64 $inMemoryVa -ProcessID $ProcessId | Select -ExpandProperty PhysicalAddress
+                    $result = Write-PhysicalMemory -Handle $Handle -PhysicalAddress $PA -Bytes $clean.Bytes -CacheType Cached
+                    $ok     = $result.Status.NTSTATUS -eq "0x00000000"
+
+                    if ($ok) {
+                        $restoredCount++
+                        Write-Host ("  [+] {0,-36} restored ({1} bytes)" -f $fn, $diffCount)
+                    }
+                    else {
+                        $failedCount++
+                        Write-Host ("  [-] {0,-36} FAILED   (0x{1})" -f $fn, $result.Status.NTSTATUS)
+                    }
+
+                    $results += [PSCustomObject]@{
+                        Function    = $fn
+                        Hooked      = $true
+                        DiffBytes   = $diffCount
+                        VA          = '0x{0:X}' -f $inMemoryVa
+                        Restored    = $ok
+                        HookBytes   = ($liveBytes.Bytes[0..($clean.Bytes.Count - 1)])
+                        CleanBytes  = $clean.Bytes
+                    }
+                }
+            }
+        }
+
+        # Summary
+        $checkedCount = $targets.Count - $skippedCount
+        Write-Host "  $('-' * 65)"
+        if ($ScanOnly) {
+            Write-Host "  Scan: $hookedCount hooked / $checkedCount checked ($skippedCount not exported)"
+        }
+        else {
+            Write-Host "  Done: $restoredCount restored | $failedCount failed | $($checkedCount - $hookedCount) clean | $skippedCount skipped"
+        }
+        Write-Host
+
+        # Display table
+        if ($results.Count -gt 0) {
+            $results | Format-Table @(
+                @{L='Function';   E={$_.Function}}
+                @{L='Diff';       E={$_.DiffBytes}; A='Right'}
+                @{L='VA';         E={$_.VA}}
+                @{L='Status';     E={if($_.Restored){'Restored'} else{'FAILED'}}}
+                @{L='Hook Bytes'; E={($_.HookBytes[0..7] | ForEach-Object {'{0:X2}' -f $_}) -join ' '}}
+            ) -AutoSize
+        }
+    }
+    finally {
+        Set-ProcessProtection -Handle $Handle -ProcessId $ProcessId -Signer None -Type None -NoLog | Out-Null
+        if ($ownHandle) {
+            Release-IntPtr $Handle -Method NtHandle
+        }
+    }
+}
 #endregion
 #region Thread
 <#
@@ -4707,6 +5524,14 @@ function Enum-KernelTimer {
     $KDPC_DeferredRoutine       = 24
     $KDPC_DeferredContext       = 32
 
+    $osVersion = [System.Environment]::OSVersion.Version
+    if ($osVersion.Build -ge 22000) {
+        # Win11+
+        $KPRCB_TimerTable        = 0x4100
+        $KTIMER_TABLE_ENTRY_Size = 32
+        $KTIMER_TABLE_ENTRY_Count = 512
+    }
+
     # --- Get ntoskrnl base ---
     $ntInfo = Get-KernelModuleInfo -Handle $Handle -ModuleName "ntoskrnl.exe"
     $ntBase = $ntInfo.ImageBase
@@ -4726,7 +5551,7 @@ function Enum-KernelTimer {
 
         Write-Host "[*] Calling KeCancelTimer(0x$("{0:X}" -f $TimerVA))..." -ForegroundColor Yellow
         $resLt = Invoke-KernelFunctionAtVa -Handle $Handle -FunctionVA $keCancelVA -Args @($TimerVA)
-        if ($resLt.Status -eq 0) {
+        if ($resLt.Status.NTStatus -eq 0) {
             $cancelled = if ($resLt.ReturnValue -ne 0) { "was active (now cancelled)" } else { "was not active" }
             Write-Host "[+] KeCancelTimer returned: timer $cancelled" -ForegroundColor Green
         } else {
@@ -5475,8 +6300,12 @@ function Resolve-SsdtTable {
         $mc  = $modCache[$mod]
         $rva = [Int64]$e.FunctionVA - $mc.RuntimeBase
 
-        $name = if ($map.ContainsKey([int]$e.Index)) { $map[[int]$e.Index] }
-                else { 'Sub_{0:X}' -f ($peImageBase + $rva) }
+        $name = if ($map.ContainsKey([int]$e.Index)) {
+            $map[[int]$e.Index]
+        } else {
+            try   { (Resolve-SymbolName -Rva $rva).Name }
+            catch { 'Sub_{0:X}' -f ($peImageBase + $rva) }
+        }
         $pdb = try {
           if ($name.StartsWith('Sub_')) {
             throw
@@ -8811,7 +9640,7 @@ function Format-FirmwareTables {
 #endregion
 #region CI
 
-# g_CiOptions — Code Integrity runtime flags (ci.dll)
+# g_CiOptions Code Integrity runtime flags (ci.dll)
 #
 # Verified against ci.dll + ci.pdb
 #   PDB GUID : {79518881-5227-1837-BC75-2406FC8168D6}
@@ -8826,7 +9655,7 @@ enum CodeIntegrityOptions {
     None                    = 0x0000
     CiDebugFlag0            = 0x0001      # Registry: DebugFlags bit 0. In default value.
     Enabled                 = 0x0002      # CI enforcement active. TEST cl,2 on g_CiOptions.
-    CiPolicyActive          = 0x0004      # CiInitialize: OR ecx,6 — set with Enabled when SI policy enforcement active. CiValidateImageHeader: controls reprieve strictness.
+    CiPolicyActive          = 0x0004      # CiInitialize: OR ecx,6 set with Enabled when SI policy enforcement active. CiValidateImageHeader: controls reprieve strictness.
     TestSign                = 0x0008      # BCD TESTSIGNING option. In default value.
     AllowDebugWithEnabled   = 0x0010      # Registry: DebugFlags bit 4.
     FlightSign              = 0x0020      # SI policy: allow flight-signed code. In default value.
@@ -8841,12 +9670,12 @@ enum CodeIntegrityOptions {
     HvciIumEnabled          = 0x4000      # VTL1 HVCI option 0x04 Isolated User Mode. BTS @ 0x45690. 6 TEST refs.
     HvciKmciEnabled         = 0x8000      # VTL1 HVCI option 0x02 Kernel-Mode CI. In default value. BTS @ 0x45542.
     HvciKmciStrictMode      = 0x10000     # VTL1 HVCI option 0x20 Strict mode. In default value. BTS @ 0x45683.
-    HvciStrictSuffix        = 0x20000     # BT on g_CiOptions @ 0x5D544 → sets HVCI query output bit 31.
-    HvciOption40000         = 0x40000     # BT on g_CiOptions @ 0x5D52C → sets HVCI query output bit 0.
-    HvciOption80000         = 0x80000     # BT on g_CiOptions @ 0x5D538 → sets HVCI query output bit 1.
-                                          # bit 20 (0x100000) — not observed
+    HvciStrictSuffix        = 0x20000     # BT on g_CiOptions @ 0x5D544 sets HVCI query output bit 31.
+    HvciOption40000         = 0x40000     # BT on g_CiOptions @ 0x5D52C sets HVCI query output bit 0.
+    HvciOption80000         = 0x80000     # BT on g_CiOptions @ 0x5D538 sets HVCI query output bit 1.
+                                          # bit 20 (0x100000) not observed
     HvciDisableAllowed      = 0x200000    # VTL1 HVCI option 0x40 allows disabling HVCI. BTS @ 0x4569D.
-                                          # bit 22 (0x400000) — not observed
+                                          # bit 22 (0x400000) not observed
     TestCertTrustedByPolicy = 0x800000    # WDAC policy trusts test code-signing CA. BTS directly @ 0x63C70.
     TestSignTrustedByPolicy = 0x1000000   # WDAC policy trusts TestSign EKU. Not confirmed in this build.
 }
@@ -8895,6 +9724,10 @@ try {
     $ntMod  = Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe'
     $ntBase = [Int64]$ntMod.ImageBase
 
+    # Resolve-SymbolRva -FunctionName MiAllocateVirtualMemory
+    # Resolve-SymbolName -Rva 6781248
+    # Resolve-StructInfo -TypeName "KTHREAD" | Format-Table -AutoSize 
+
     # g_CiOptions Value
     $CiBase = Get-KernelModuleList | ? Name -EQ 'ci.dll' | select -ExpandProperty ImageBase
     $CiRVA  = Resolve-SymbolRva -BinaryPath "C:\Windows\System32\ci.dll" -FunctionName g_CiOptions
@@ -8916,7 +9749,7 @@ try {
     # Parse-ObjectDirectory -Handle $hFile
 
     # Resolve-SsdtTable -Handle $hFile -Table SSDT |
-    #    Format-Table -Property Index,RVA,PDB,FunctionVA,StackParams,Module,Name,Base,Sub -AutoSize
+    #   Format-Table -Property Index,RVA,PDB,FunctionVA,StackParams,Module,Name,Base,Sub -AutoSize
 
     # Read Firmware tables
     # Format-FirmwareTables -Handle $hFile
@@ -9015,6 +9848,9 @@ try {
     $Params = $([Int64]$eProc, 0L)
     Inject-ThreadApc -Handle $hFile -ProcessId $ProcID -FunctionVA $FuncVA -Args $Params
     #>
+
+    # Unhook Ntdll calls
+    #Invoke-UnhookProcess -Handle $hFile -ProcessId $PID
 
     # Read process / VA / PA / page-table walk
     # $pt = Resolve-PageTableWalk -Handle $hFile -VA64 ([Int64]$TargetVA) -ProcessID $PID
