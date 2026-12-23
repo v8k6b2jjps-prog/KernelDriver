@@ -140,7 +140,7 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 | Function | Description |
 |:--|:--|
 | `Map-Driver` | Maps an unsigned driver into kernel space (PE sections, relocations, `/GS` cookie, IAT, chunked write, `MmSetPageProtection` on 22000+, `DRIVER_OBJECT` creation, `DriverEntry`, and `DO_DEVICE_INITIALIZING` cleanup) |
-| `Enum-Callback` | Enumerates or disables/removes kernel callbacks (`Process`, `Thread`, `ImageLoad`, `Registry`, `ObProcess`, `ObThread`) via PDB RVAs, exports, `-Force`, or `OB_CALLBACK_ENTRY` patching |
+| `Enum-Callback` | Enumerates or disables/removes kernel callbacks (Process, Thread, ImageLoad, Registry, ObProcess, ObThread, Etw) via PDB RVAs, exports, -Force, OB_CALLBACK_ENTRY patching, or ETW _ETW_REG_ENTRY callback zeroing |
 | `Enum-FltMgrCallbacks` | Enumerates Filter Manager filters, instances, volumes, and pre/post-operation callbacks |
 | `Remove-FltCallback` | Experimental minifilter callback removal using internal Filter Manager routines |
 ### PTE Binding & Memory Readers
