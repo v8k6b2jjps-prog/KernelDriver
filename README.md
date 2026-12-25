@@ -103,6 +103,7 @@ Six methods for writing to kernel addresses that are normally read-only (`.text`
 
 These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kernel` via `Invoke-UserPteBinding`, PTE-binding IOCTLs `0x222068` / `0x22206C` = `0x81A` / `0x81B`) for:
 - **Process protection:** `PS_PROTECTION` read/write in `EPROCESS`
+- **Handle Enumeration:** Walk a target process's kernel `_HANDLE_TABLE` levels (`0`–`2`), decode `_OBJECT_HEADER` type indices with `ObHeaderCookie` and `ObTypeIndexTable`, and resolve object/body details (`Enum-ProcessHandles`)
 - **Process Token:** Copy Process Token to Another Process Token
 - **Process List:** Enum Process list based on 3 internal sources (`CidTable`, `ActiveLinks`, `CsrList`)
 - **Eprocess & Thread Info:** Parse `EPROCESS` fields from PID/pointer and enumerate process threads via `ntoskrnl` export offset resolution
@@ -118,17 +119,12 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 - **PDB Symbols:** PE CodeView parsing, PDB download from Microsoft Symbol Server, symbol RVA/name resolution, and struct/type field enumeration via `dbghelp.dll`
 - **Processor & Interrupt State:** per-CPU `KPCR`/`KPRCB`, `GDT`, `IDT` vector/hook inspection, and `TSS64` stack pointers
 
-### Processor & Interrupt State
-
-| Function | Description |
-|:--|:--|
-| `Get-ProcessorState` | Dumps per-processor `KPCR`/`KPRCB`, `GDT`, `IDT` (with hook/ISR checks), and `TSS64` (`RSP0`/`IST*`) state for a target CPU |
-
-### Process, Token & Protection
+### Process, Handles, Token & Protection
 
 | Function | Description |
 |:--|:--|
 | `Get-ProcessList` | Enumerates processes across internal sources (`CidTable`, `ActiveLinks`, `CsrList` — temporarily elevates caller to `PP WinTcb` to read `csrss.exe` and restores `None` afterward) |
+| `Enum-ProcessHandles` | Walks `_HANDLE_TABLE` (`TableCode` levels 0–2) for `-ProcessId` using kernel handle `-Handle`, decodes `_OBJECT_HEADER` types via `ObHeaderCookie` / `ObTypeIndexTable`, and optionally resolves object metadata (`-IncludeObjectInfo`), body details like `File`/`Process`/`Thread`/`Section`/`Key`/`SymbolicLink` (`-IncludeBodyFields`) |
 | `Get-EprocessInfo` | Resolves and parses `EPROCESS` fields from `-ProcessId` or `-EprocessAddress` |
 | `Get-ThreadInfo` | Enumerates threads for a `-ProcessID` by resolving `EPROCESS`/`ETHREAD`/`KTHREAD` offsets from `ntoskrnl` exports (with build fallbacks) and walking `ThreadListHead` |
 | `Find-PsProtectionOffset` | Build-number lookup table for the `PS_PROTECTION` offset in `EPROCESS` (supports 10240 → 26100+) |
@@ -219,6 +215,12 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 | `Set-IntPtr` | (Internal) Marshals typed scalar fields into an unmanaged memory buffer (`IntPtr`) for `UNICODE_STRING`, `ANSI_STRING`, `OBJECT_ATTRIBUTES`, and `CLIENT_ID` structs |
 | `Invoke-NtCall` | Dynamically resolves DLL exports via `LdrGetDllHandle` / `LdrGetProcedureAddress` (or symbol RVA fallback) and invokes them via `StdCall` delegates with typed integer returns |
 | `Invoke-Syscall` | Resolves the SSN (system service number) for a native export and executes a direct `syscall` (or driver-backed syscall stub) with pointer-sized arguments |
+
+### Processor & Interrupt State
+
+| Function | Description |
+|:--|:--|
+| `Get-ProcessorState` | Dumps per-processor `KPCR`/`KPRCB`, `GDT`, `IDT` (with hook/ISR checks), and `TSS64` (`RSP0`/`IST*`) state for a target CPU |
 
 **Supported Signers:** `None` · `Authenticode` · `CodeGen` · `Antimalware` · `Lsa` · `Windows` · `WinTcb` · `WinSystem` · `App`
 
@@ -526,7 +528,20 @@ try {
     Inject-ThreadApc -Handle $hFile -ProcessId $ProcID -FunctionVA $FuncVA -Args $Params
     #>
 
-    # Unhook Ntdll calls
+    # >>>>>>>>>> 
+
+    # Now you god. System Token, System/TI Token Hijack
+    # Set-ProcessToken -Handle $hFile -SourcePid 4 -TargetPid $PID
+
+    # Set SeTcbPrivilege for current Process
+    # Set-ProcessPrivileges -Handle $hFile -ProcessId $PID -Action Enable -PrivilegeName "SeTcbPrivilege" | Format-Table -AutoSize
+
+    # Set WinTcb, PP, to open System Process
+    # Set-ProcessProtection -Handle $hFile -ProcessId $PID -Signer WinTcb -Type PP
+
+    # <<<<<<<<<<
+
+    # Unhook Process Ntdll calls
     # Invoke-UnhookProcess -Handle $hFile -ProcessId $PID
 
     # Read process / VA / PA / page-table walk
@@ -585,24 +600,15 @@ try {
     Set-SsdtHook -Remove -Context $ctx
     #>
 
-    # Get-ProcessList -Handle $hFile -Source CsrList | select -ExpandProperty Processes
+    # Get-ProcessList  -Handle $hFile -Source CsrList | select -ExpandProperty Processes
     # Get-EprocessInfo -Handle $hFile -ProcessId $PID
-
-    # >>>>>>>>>> 
-
-    # Now you god. System Token, System/TI Token Hijack
-    # Set-ProcessToken -Handle $hFile -SourcePid 4 -TargetPid $PID
-
-    # Set SeTcbPrivilege for current Process
-    # Set-ProcessPrivileges -Handle $hFile -ProcessId $PID -Action Enable -PrivilegeName "SeTcbPrivilege" | Format-Table -AutoSize
-
-    # Set WinTcb, PP, to open System Process
-    # Set-ProcessProtection -Handle $hFile -ProcessId $PID -Signer WinTcb -Type PP
-
-    # <<<<<<<<<<
 
     # Get Thread Info For Specific Process
     # Get-ThreadInfo -Handle $hFile -ProcessID $PID -Format
+
+    #Enum-ProcessHandles -Handle $hFile -ProcessId $Pid `
+    #    -IncludeObjectInfo -IncludeBodyFields |
+    #    Format-Table Handle, Type, Refs, Status, Detail -AutoSize
 }
 finally {
   Release-IntPtr $hFile -Method NtHandle
