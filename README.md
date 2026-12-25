@@ -169,7 +169,9 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 | `Resolve-SsdtTable` | Combines `Get-SyscallMap` with `Enum-SsdtTable` or `Enum-ShadowSsdtTable`, resolving per-module runtime bases, on-disk PE `ImageBase`s, `Sub_<VA>` fallbacks, and PDB RVAs |
 
 ### Symbols
+
 | Function | Description |
+|:--|:--|
 | `Resolve-SymbolRva` | Extracts CodeView (`RSDS`) info from a PE, downloads the PDB from Microsoft's symbol server if missing, and resolves symbol RVAs via `dbghelp.dll` |
 | `Resolve-SymbolName` | Reverse of `Resolve-SymbolRva` -- resolves RVA or VA back to a symbol name via `SymFromAddr` using the same PE parse + PDB download core |
 | `Resolve-StructInfo` | Resolves struct fields from PDB — name, offset, size, type, bitfield position |
