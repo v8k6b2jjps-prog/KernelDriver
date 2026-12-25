@@ -116,6 +116,13 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 - **Nt Call:** dynamic LdrGetDllHandle / LdrGetProcedureAddress or symbol RVA resolution with StdCall delegate invocation (Invoke-NtCall) and typed integer returns.
 - **Unhooking:** scan or restore hooked `ntdll.dll` syscall stubs in any process via physical-memory patching (160+ Nt functions)
 - **PDB Symbols:** PE CodeView parsing, PDB download from Microsoft Symbol Server, symbol RVA/name resolution, and struct/type field enumeration via `dbghelp.dll`
+- **Processor & Interrupt State:** per-CPU `KPCR`/`KPRCB`, `GDT`, `IDT` vector/hook inspection, and `TSS64` stack pointers
+
+### Processor & Interrupt State
+
+| Function | Description |
+|:--|:--|
+| `Get-ProcessorState` | Dumps per-processor `KPCR`/`KPRCB`, `GDT`, `IDT` (with hook/ISR checks), and `TSS64` (`RSP0`/`IST*`) state for a target CPU |
 
 ### Process, Token & Protection
 
@@ -128,6 +135,8 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 | `Get-ProcessProtection` | Read current protection — returns Signer name, Type (`None` / `PPL` / `PP`), raw byte |
 | `Set-ProcessProtection` | Write new protection — ValidateSet tab-completion for Signer and Type, blocks PID ≤ 4 |
 | `Set-ProcessToken` | Copies process token from `-SourcePid` to `-TargetPid` |
+| `Set-ProcessPrivileges` | Reads/edits `_SEP_TOKEN_PRIVILEGES` bitmasks (`Present`/`Enabled`/`Default`) via PDB offsets and kernel writes |
+| `Scan-PrivilegesTables` | Reads `lsasrv.dll` privilege tables (`AdtpKnownPrivilege`/`LsapKnownPrivilege`) by temporarily unprotecting `lsass` and restoring it |
 
 ### Unhooking & Integrity
 
@@ -143,6 +152,7 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 | `Enum-Callback` | Enumerates or disables/removes kernel callbacks (Process, Thread, ImageLoad, Registry, ObProcess, ObThread, Etw) via PDB RVAs, exports, -Force, OB_CALLBACK_ENTRY patching, or ETW _ETW_REG_ENTRY callback zeroing |
 | `Enum-FltMgrCallbacks` | Enumerates Filter Manager filters, instances, volumes, and pre/post-operation callbacks |
 | `Remove-FltCallback` | Experimental minifilter callback removal using internal Filter Manager routines |
+
 ### PTE Binding & Memory Readers
 
 | Function | Description |
@@ -174,7 +184,8 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 | `Resolve-ExportAddress` | Parses a PE file on disk to resolve an exported function's RVA, file offset, static base, and raw bytes |
 | `Resolve-SymbolRva` | Extracts CodeView (`RSDS`) info from a PE, downloads the PDB from Microsoft's symbol server if missing, and resolves symbol RVAs via `dbghelp.dll` |
 | `Resolve-SymbolName` | Reverse of `Resolve-SymbolRva` -- resolves RVA or VA back to a symbol name via `SymFromAddr` using the same PE parse + PDB download core |
-| `Resolve-StructInfo` | Resolves a struct/type name from PDB via `SymGetTypeFromName` + `SymGetTypeInfo`, enumerates all fields with name, offset, size, type (recursive pointer/array/UDT/enum/typedef resolution), and bitfield position |
+| `Resolve-StructInfo` | Resolves struct fields from PDB — name, offset, size, type, bitfield position |
+| `Resolve-StructTree` | BFS-expands a struct tree from PDB, printing nested sub-structs with box-drawing, dedup, and configurable depth/stop-types |
 | `Dump-FirmwareTables` | Scans/reads SMBIOS and ACPI tables from physical memory and decodes structured fields using `Fw` structs |
 | `Format-FirmwareTables` | Prints formatted SMBIOS and ACPI summaries and tables from `Dump-FirmwareTables` |
 
@@ -281,6 +292,51 @@ try {
     # $lstar = (Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000082).Value
     # $gs    = (Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000101).Value
 
+    <#
+    # --- KPCR dump with IDT / GDT / TSS ---
+    $r = Get-KpcrInfo -Handle $hFile -ProcessorIndex 0 -IncludeIDT -IncludeGDT -IncludeTSS
+
+    # Core info
+    Write-Host '=== KPCR / KPRCB ===' -ForegroundColor Cyan
+    $r | Format-List -Property Processor, KpcrAddress, SelfPtr, SelfPtrValid,
+        GdtBase, IdtBase, TssBase, Irql, MajorVersion, MinorVersion,
+        StallScaleFactor, L2CacheSize, KdVersionBlock,
+        PrcbAddress, CurrentPrcbPtr, ProcNumber,
+        CurrentThread, NextThread, IdleThread,
+        NestingLevel, InterruptRequest, RspBase, MxCsr,
+        CpuVendor, VendorString, CpuType, CpuID, CpuStep, CpuModel, CpuStepping,
+        MHz, TscFrequency, CoresPerPhysical, LogicalPerCore, InitialApicId, FeatureBits,
+        Group, GroupSetMember, ParentNode,
+        PrcbMajorVersion, PrcbMinorVersion, BuildType,
+        KeSystemCalls, KeContextSwitches, InterruptCount, KernelTime, UserTime, DpcTime, InterruptTime
+
+    # GDT table
+    if ($r.GDT) {
+        Write-Host '=== GDT ===' -ForegroundColor Cyan
+        $r.GDT | Format-Table Selector, Name, Type, DPL, Present, LongMode, Base, Limit, EntrySize -AutoSize
+    }
+
+    # IDT summary (hooked only, or first 16)
+    if ($r.IDT) {
+        Write-Host "=== IDT === (HookedCount: $($r.HookedIDTCount))" -ForegroundColor Cyan
+        $hooked = @($r.IDT | Where-Object Hooked)
+        if ($hooked.Count -gt 0) {
+            Write-Host '  Hooked vectors:' -ForegroundColor Yellow
+            $hooked | Format-Table VectorHex, ISR, GateType, IST, Module -AutoSize
+        } else {
+            Write-Host '  No hooked IDT entries detected.' -ForegroundColor Green
+            # Show first 32 as sample
+            $r.IDT[0..31] | Format-Table VectorHex, ISR, GateType, DPL, IST -AutoSize
+        }
+    }
+
+    # TSS
+    if ($r.TSS) {
+        Write-Host '=== TSS64 ===' -ForegroundColor Cyan
+        $r.TSS | Format-List
+    }
+    #>
+
     $ntMod  = Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe'
     $ntBase = [Int64]$ntMod.ImageBase
 
@@ -344,9 +400,10 @@ try {
        ([BitConverter]::ToInt64($Ret.Bytes, 0)))
     #>
 
-    # Resolve-SymbolRva -FunctionName MiAllocateVirtualMemory
+    # Resolve-SymbolRva  -FunctionName MiAllocateVirtualMemory
     # Resolve-SymbolName -Rva 6781248
-    # Resolve-StructInfo -TypeName "KTHREAD" | Format-Table -AutoSize 
+    # Resolve-StructInfo -TypeName "KTHREAD" | Format-Table -AutoSize
+    # Resolve-StructTree -TypeName "KTHREAD" -MaxDepth 3
 
     # g_CiOptions Value
     $CiBase = Get-KernelModuleList | ? Name -EQ 'ci.dll' | select -ExpandProperty ImageBase
@@ -470,7 +527,7 @@ try {
     #>
 
     # Unhook Ntdll calls
-    #Invoke-UnhookProcess -Handle $hFile -ProcessId $PID
+    # Invoke-UnhookProcess -Handle $hFile -ProcessId $PID
 
     # Read process / VA / PA / page-table walk
     # $pt = Resolve-PageTableWalk -Handle $hFile -VA64 ([Int64]$TargetVA) -ProcessID $PID
@@ -531,8 +588,18 @@ try {
     # Get-ProcessList -Handle $hFile -Source CsrList | select -ExpandProperty Processes
     # Get-EprocessInfo -Handle $hFile -ProcessId $PID
 
+    # >>>>>>>>>> 
+
+    # Now you god. System Token, System/TI Token Hijack
     # Set-ProcessToken -Handle $hFile -SourcePid 4 -TargetPid $PID
+
+    # Set SeTcbPrivilege for current Process
+    # Set-ProcessPrivileges -Handle $hFile -ProcessId $PID -Action Enable -PrivilegeName "SeTcbPrivilege" | Format-Table -AutoSize
+
+    # Set WinTcb, PP, to open System Process
     # Set-ProcessProtection -Handle $hFile -ProcessId $PID -Signer WinTcb -Type PP
+
+    # <<<<<<<<<<
 
     # Get Thread Info For Specific Process
     # Get-ThreadInfo -Handle $hFile -ProcessID $PID -Format
