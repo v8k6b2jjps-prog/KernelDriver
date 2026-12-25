@@ -168,7 +168,15 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 | `Enum-ShadowSsdtTable` | Walks descriptor 1 (`+0x20`) of `KeServiceDescriptorTableShadow` for GUI/win32k syscalls, decodes entries, resolves VAs to modules, and flags entries outside `win32k*.sys` (`-HooksOnly`) |
 | `Resolve-SsdtTable` | Combines `Get-SyscallMap` with `Enum-SsdtTable` or `Enum-ShadowSsdtTable`, resolving per-module runtime bases, on-disk PE `ImageBase`s, `Sub_<VA>` fallbacks, and PDB RVAs |
 
-### Object Namespace, Modules, Symbols & Firmware
+### Symbols
+
+| `Resolve-SymbolRva` | Extracts CodeView (`RSDS`) info from a PE, downloads the PDB from Microsoft's symbol server if missing, and resolves symbol RVAs via `dbghelp.dll` |
+| `Resolve-SymbolName` | Reverse of `Resolve-SymbolRva` -- resolves RVA or VA back to a symbol name via `SymFromAddr` using the same PE parse + PDB download core |
+| `Resolve-StructInfo` | Resolves struct fields from PDB — name, offset, size, type, bitfield position |
+| `Resolve-EnumInfo` | Resolves enum members and values (unwrapping typedefs) from PDB via dbghelp.dll (SymTagEnum, TI_FINDCHILDREN, TI_GET_VALUE) |
+| `Resolve-StructTree` | BFS-expands a struct tree from PDB, printing nested sub-structs with box-drawing, dedup, and configurable depth/stop-types |
+
+### Object Namespace, Modules, Firmware
 
 | Function | Description |
 |:--|:--|
@@ -178,10 +186,6 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 | `Get-KernelDriverList` | Walks PsLoadedModuleList via KldrDataTableEntry (0xa0) | Source, Name, FullPath, ImageBase, ImageEnd, ImageSize, EntryPoint, EntryAddress, RawEntry |
 | `Resolve-VaToModule` | Maps a kernel virtual address to its owning module name using `Get-KernelModuleList` |
 | `Resolve-ExportAddress` | Parses a PE file on disk to resolve an exported function's RVA, file offset, static base, and raw bytes |
-| `Resolve-SymbolRva` | Extracts CodeView (`RSDS`) info from a PE, downloads the PDB from Microsoft's symbol server if missing, and resolves symbol RVAs via `dbghelp.dll` |
-| `Resolve-SymbolName` | Reverse of `Resolve-SymbolRva` -- resolves RVA or VA back to a symbol name via `SymFromAddr` using the same PE parse + PDB download core |
-| `Resolve-StructInfo` | Resolves struct fields from PDB — name, offset, size, type, bitfield position |
-| `Resolve-StructTree` | BFS-expands a struct tree from PDB, printing nested sub-structs with box-drawing, dedup, and configurable depth/stop-types |
 | `Dump-FirmwareTables` | Scans/reads SMBIOS and ACPI tables from physical memory and decodes structured fields using `Fw` structs |
 | `Format-FirmwareTables` | Prints formatted SMBIOS and ACPI summaries and tables from `Dump-FirmwareTables` |
 
@@ -404,8 +408,9 @@ try {
 
     # Resolve-SymbolRva  -FunctionName MiAllocateVirtualMemory
     # Resolve-SymbolName -Rva 6781248
+    # Resolve-EnumInfo -TypeName '_PS_PROTECTED_SIGNER' | Format-Table -AutoSize
     # Resolve-StructInfo -TypeName "KTHREAD" | Format-Table -AutoSize
-    # Resolve-StructTree -TypeName "KTHREAD" -MaxDepth 3
+    # Resolve-StructTree -TypeName "KTHREAD" -MaxDepth 9999
 
     # g_CiOptions Value
     $CiBase = Get-KernelModuleList | ? Name -EQ 'ci.dll' | select -ExpandProperty ImageBase
@@ -606,7 +611,7 @@ try {
     # Get Thread Info For Specific Process
     # Get-ThreadInfo -Handle $hFile -ProcessID $PID -Format
 
-    #Enum-ProcessHandles -Handle $hFile -ProcessId $Pid `
+    # Enum-ProcessHandles -Handle $hFile -ProcessId $Pid `
     #    -IncludeObjectInfo -IncludeBodyFields |
     #    Format-Table Handle, Type, Refs, Status, Detail -AutoSize
 }

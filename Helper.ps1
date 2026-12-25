@@ -1262,6 +1262,308 @@ function Resolve-SymbolName {
 
     return $results
 }
+function Resolve-EnumInfo {
+    param (
+        [string]  $BinaryPath     = "C:\Windows\System32\ntoskrnl.exe",
+        [string[]]$TypeName       = @("_PS_PROTECTED_SIGNER"),
+        [string]  $DownloadFolder = "C:\Symbols",
+        [switch]  $NoLog
+    )
+
+    # -- Phase 1: Parse PE headers --
+    $bytes  = [System.IO.File]::ReadAllBytes($BinaryPath)
+    $pinned = [GCHandle]::Alloc($bytes, [GCHandleType]::Pinned)
+
+    try {
+        $pBase = $pinned.AddrOfPinnedObject()
+
+        $DOS = [Marshal]::PtrToStructure($pBase, [Type][PE+_IMAGE_DOS_HEADER])
+        $NT  = [Marshal]::PtrToStructure(
+            [IntPtr]($pBase.ToInt64() + $DOS.e_lfanew),
+            [Type][PE+_IMAGE_NT_HEADERS64]
+        )
+
+        $ImageBase    = $NT.OptionalHeader.ImageBase
+        $SizeOfImage  = $NT.OptionalHeader.SizeOfImage
+        $debugDirRVA  = $NT.OptionalHeader.DataDirectory[6].VirtualAddress
+        $debugDirSize = $NT.OptionalHeader.DataDirectory[6].Size
+
+        if ($debugDirRVA -eq 0) { throw "No debug directory in PE." }
+
+        # Build sections array + RVA-to-offset converter
+        $secBase  = $pBase.ToInt64() + $DOS.e_lfanew + [Marshal]::SizeOf([Type][PE+_IMAGE_NT_HEADERS64])
+        $secSize  = [Marshal]::SizeOf([Type][PE+_IMAGE_SECTION_HEADER])
+        $Sections = @(0..($NT.FileHeader.NumberOfSections - 1) | % {
+            [Marshal]::PtrToStructure([IntPtr]($secBase + ($_ * $secSize)), [Type][PE+_IMAGE_SECTION_HEADER])
+        })
+
+        $RvaToOffset = {
+            param([uint32]$Rva)
+            foreach ($s in $Sections) {
+                if ($Rva -ge $s.VirtualAddress -and $Rva -lt ($s.VirtualAddress + $s.SizeOfRawData)) {
+                    return $Rva - $s.VirtualAddress + $s.PointerToRawData
+                }
+            }
+            throw "RVA 0x$($Rva.ToString('X')) not found in any section."
+        }
+
+        # Walk debug directory for IMAGE_DEBUG_TYPE_CODEVIEW (2)
+        $debugDirFileOffset = & $RvaToOffset $debugDirRVA
+
+        $pdbName = $null
+        $pdbGuid = $null
+        $pdbAge  = 0
+        $dbgEntrySize = [Marshal]::SizeOf([Type][PE+_IMAGE_DEBUG_DIRECTORY])
+        $numEntries   = [int]($debugDirSize / $dbgEntrySize)
+
+        for ($i = 0; $i -lt $numEntries; $i++) {
+            $dbg = [Marshal]::PtrToStructure(
+                [IntPtr]($pBase.ToInt64() + $debugDirFileOffset + ($i * $dbgEntrySize)),
+                [Type][PE+_IMAGE_DEBUG_DIRECTORY]
+            )
+
+            if ($dbg.Type -ne 2) { continue }
+
+            $pRsds = [IntPtr]($pBase.ToInt64() + $dbg.PointerToRawData)
+            $sig = [Marshal]::PtrToStringAnsi($pRsds, 4)
+
+            if ($sig -ne 'RSDS') { continue }
+
+            $guidBytes = [byte[]]::new(16)
+            [Marshal]::Copy([IntPtr]($pRsds.ToInt64() + 4), $guidBytes, 0, 16)
+            $pdbGuid = (New-Object Guid (, $guidBytes)).ToString("N").ToUpper()
+            $pdbAge  = [uint32][Marshal]::ReadInt32($pRsds, 20)
+
+            $pdbName = Split-Path ([Marshal]::PtrToStringAnsi([IntPtr]($pRsds.ToInt64() + 24))) -Leaf
+            break
+        }
+
+        if (-not $pdbName) { throw "RSDS CodeView record not found in debug directory." }
+
+    } finally {
+        $pinned.Free()
+    }
+
+    # -- Phase 2: Download PDB if missing --
+    $destination = Join-Path $DownloadFolder "$pdbName\$pdbGuid$pdbAge\$pdbName"
+    if (-not (Test-Path $destination)) {
+        if (!$NoLog.IsPresent) {
+            Write-Warning "PDB missing locally. Downloading..."
+        }
+        New-Item -ItemType Directory -Path (Split-Path $destination) -Force | Out-Null
+        $url = "https://msdl.microsoft.com/download/symbols/$pdbName/$pdbGuid$pdbAge/$pdbName"
+        Invoke-WebRequest -Uri $url -OutFile $destination -UserAgent "Microsoft-Symbol-Server/10.0.0.0"
+    }
+
+    # -- Phase 3: Resolve enum info via dbghelp --
+    $hPseudo = [IntPtr]::new(0xDEAD0000 + (Get-Random -Max 0xFFFF))
+
+    $SIZEOF_SYMBOL_INFO = 88
+    $MAX_SYM_NAME       = 2000
+    $BufferSize         = $SIZEOF_SYMBOL_INFO + ($MAX_SYM_NAME * 2)
+
+    $PdbDir = Split-Path $destination
+    [void]$KHNtApi::SymInitialize($hPseudo, $PdbDir, $false)
+
+    try {
+        $modBase = $KHNtApi::SymLoadModuleEx(
+            $hPseudo, [IntPtr]::Zero, $destination, $null,
+            $ImageBase, $SizeOfImage, [IntPtr]::Zero, [uint32]0
+        )
+        if ($modBase -eq 0) { throw "Failed to load module in dbghelp." }
+
+        # -- IMAGEHLP_SYMBOL_TYPE_INFO constants --
+        $TI_GET_SYMTAG        = [uint32]0
+        $TI_GET_SYMNAME       = [uint32]1
+        $TI_GET_LENGTH        = [uint32]2
+        $TI_GET_TYPE          = [uint32]3
+        $TI_FINDCHILDREN      = [uint32]7
+        $TI_GET_VALUE         = [uint32]11
+        $TI_GET_CHILDRENCOUNT = [uint32]13
+
+        # -- SymTag constants --
+        $SymTagEnum    = 12
+        $SymTagTypedef = 17
+
+        # -- Helper: read a DWORD via SymGetTypeInfo --
+        function Get-TypeInfoDword {
+            param([uint64]$mod, [uint32]$typeId, [uint32]$what)
+            $p = [Marshal]::AllocHGlobal(4)
+            try {
+                if ($KHNtApi::SymGetTypeInfo($hPseudo, $mod, $typeId, $what, $p)) {
+                    return [uint32][Marshal]::ReadInt32($p)
+                }
+                return $null
+            } finally { [Marshal]::FreeHGlobal($p) }
+        }
+
+        # -- Helper: read a ULONG64 via SymGetTypeInfo --
+        function Get-TypeInfoQword {
+            param([uint64]$mod, [uint32]$typeId, [uint32]$what)
+            $p = [Marshal]::AllocHGlobal(8)
+            try {
+                if ($KHNtApi::SymGetTypeInfo($hPseudo, $mod, $typeId, $what, $p)) {
+                    return [uint64][BitConverter]::ToUInt64([BitConverter]::GetBytes([Marshal]::ReadInt64($p)), 0)
+                }
+                return $null
+            } finally { [Marshal]::FreeHGlobal($p) }
+        }
+
+        # -- Helper: read a type name (WCHAR*) via TI_GET_SYMNAME --
+        function Get-TypeInfoName {
+            param([uint64]$mod, [uint32]$typeId)
+            $pp = [Marshal]::AllocHGlobal([IntPtr]::Size)
+            try {
+                if ($KHNtApi::SymGetTypeInfo($hPseudo, $mod, $typeId, $TI_GET_SYMNAME, $pp)) {
+                    $namePtr = [Marshal]::ReadIntPtr($pp)
+                    $name    = [Marshal]::PtrToStringUni($namePtr)
+                    [Marshal]::FreeHGlobal($namePtr)
+                    return $name
+                }
+                return $null
+            } finally { [Marshal]::FreeHGlobal($pp) }
+        }
+
+        # -- Helper: read enum member constant value (VARIANT) --
+        function Get-TypeInfoEnumValue {
+            param([uint64]$mod, [uint32]$typeId)
+            $p = [Marshal]::AllocHGlobal(24)
+            try {
+                [Marshal]::Copy(([byte[]]::new(24)), 0, $p, 24)
+                if (-not $KHNtApi::SymGetTypeInfo($hPseudo, $mod, $typeId, $TI_GET_VALUE, $p)) {
+                    return $null
+                }
+
+                $vt = [Marshal]::ReadInt16($p, 0)
+                switch ($vt) {
+                    16 { return [int64][Marshal]::ReadSByte($p, 8) }   # VT_I1
+                    17 { return [uint64][Marshal]::ReadByte($p, 8) }   # VT_UI1
+                    2  { return [int64][Marshal]::ReadInt16($p, 8) }   # VT_I2
+                    18 { return [uint64][Marshal]::ReadUInt16($p, 8) }  # VT_UI2
+                    3  { return [int64][Marshal]::ReadInt32($p, 8) }   # VT_I4
+                    19 { return [uint64][Marshal]::ReadUInt32($p, 8) }  # VT_UI4
+                    20 { return [Marshal]::ReadInt64($p, 8) }          # VT_I8
+                    21 {
+                        $buf = [byte[]]::new(8)
+                        [Marshal]::Copy([IntPtr]($p.ToInt64() + 8), $buf, 0, 8)
+                        return [BitConverter]::ToUInt64($buf, 0)       # VT_UI8
+                    }
+                    22 { return [int64][Marshal]::ReadInt32($p, 8) }   # VT_INT
+                    23 { return [uint64][Marshal]::ReadUInt32($p, 8) }  # VT_UINT
+                    default {
+                        $obj = [Marshal]::GetObjectForNativeVariant($p)
+                        if ($null -ne $obj) { return $obj }
+                        return $null
+                    }
+                }
+            } finally { [Marshal]::FreeHGlobal($p) }
+        }
+
+        # -- Allocate SYMBOL_INFO buffer --
+        $pSymbolInfo = Set-IntPtr -Size $BufferSize -InitialValue $SIZEOF_SYMBOL_INFO
+        [Marshal]::WriteInt32($pSymbolInfo, 80, $MAX_SYM_NAME)
+
+        $results = @()
+
+        foreach ($name in $TypeName) {
+            $tryNames = @($name)
+            if ($name.StartsWith('_')) {
+                $tryNames += $name.Substring(1)
+            } else {
+                $tryNames += "_$name"
+            }
+
+            $found = $false
+
+            foreach ($tryName in $tryNames) {
+                [Marshal]::WriteInt32($pSymbolInfo, 0, $SIZEOF_SYMBOL_INFO)
+                [Marshal]::WriteInt32($pSymbolInfo, 80, $MAX_SYM_NAME)
+
+                if (-not $KHNtApi::SymGetTypeFromName($hPseudo, $modBase, $tryName, $pSymbolInfo)) {
+                    continue
+                }
+
+                $typeIndex = [uint32][Marshal]::ReadInt32($pSymbolInfo, 4)
+                $tag = Get-TypeInfoDword $modBase $typeIndex $TI_GET_SYMTAG
+
+                # Unwrap typedef aliases to underlying enum if present
+                if ($tag -eq $SymTagTypedef) {
+                    $inner = Get-TypeInfoDword $modBase $typeIndex $TI_GET_TYPE
+                    if ($null -ne $inner) {
+                        $innerTag = Get-TypeInfoDword $modBase $inner $TI_GET_SYMTAG
+                        if ($innerTag -eq $SymTagEnum) {
+                            $typeIndex = $inner
+                            $tag       = $innerTag
+                        }
+                    }
+                }
+
+                if ($tag -ne $SymTagEnum) {
+                    continue
+                }
+
+                $found      = $true
+                $enumName   = Get-TypeInfoName $modBase $typeIndex
+                if (-not $enumName) { $enumName = $tryName }
+                $enumSize   = Get-TypeInfoQword $modBase $typeIndex $TI_GET_LENGTH
+                $childCount = Get-TypeInfoDword $modBase $typeIndex $TI_GET_CHILDRENCOUNT
+                if ($null -eq $childCount) { $childCount = 0 }
+
+                $fcSize = 8 + (4 * [Math]::Max($childCount, 1))
+                $pFC    = [Marshal]::AllocHGlobal($fcSize)
+
+                try {
+                    [Marshal]::WriteInt32($pFC, 0, $childCount)
+                    [Marshal]::WriteInt32($pFC, 4, 0)
+
+                    if ($childCount -gt 0 -and
+                        $KHNtApi::SymGetTypeInfo($hPseudo, $modBase, $typeIndex, $TI_FINDCHILDREN, $pFC)) {
+
+                        for ($ci = 0; $ci -lt $childCount; $ci++) {
+                            $childId     = [uint32][Marshal]::ReadInt32($pFC, 8 + ($ci * 4))
+                            $memberName  = Get-TypeInfoName $modBase $childId
+                            if (-not $memberName) { $memberName = "member_$ci" }
+                            $memberValue = Get-TypeInfoEnumValue $modBase $childId
+                            $hexStr      = if ($null -ne $memberValue) {
+                                "0x$(([uint64][Convert]::ToUInt64($memberValue)).ToString('X'))"
+                            } else { "?" }
+
+                            $results += [PSCustomObject]@{
+                                Enum  = [string]$enumName
+                                Name  = [string]$memberName
+                                Value = $memberValue
+                                Hex   = $hexStr
+                                Size  = $enumSize
+                                Type  = "ENUM"
+                            }
+                        }
+                    }
+                } finally {
+                    [Marshal]::FreeHGlobal($pFC)
+                }
+
+                if (!$NoLog.IsPresent) {
+                    Write-Host "  $enumName  Size: $enumSize bytes  Values: $childCount" -ForegroundColor Cyan
+                }
+
+                break
+            }
+
+            if (-not $found) {
+                if (!$NoLog.IsPresent) {
+                    Write-Warning "Enum not found: $name  (tried: $($tryNames -join ', '))"
+                }
+            }
+        }
+
+        Release-IntPtr -handle $pSymbolInfo -Method HGlobal
+
+    } finally {
+        [void]$KHNtApi::SymCleanup($hPseudo)
+    }
+
+    return $results
+}
 function Resolve-StructInfo {
     param (
         [string]  $BinaryPath     = "C:\Windows\System32\ntoskrnl.exe",
@@ -1383,6 +1685,9 @@ function Resolve-StructInfo {
         $TI_GET_COUNT         = [uint32]12
         $TI_GET_CHILDRENCOUNT = [uint32]13
         $TI_GET_BITPOSITION   = [uint32]14
+        $TI_GET_LEXICALPARENT = [uint32]21
+        $TI_GET_UDTKIND       = [uint32]24
+        $TI_GET_NESTED        = [uint32]19
 
         # -- SymTag constants --
         $SymTagData         = 7
@@ -1486,16 +1791,33 @@ function Resolve-StructInfo {
                     return "$innerName[$count]"
                 }
 
-                # -- UDT / Enum / Typedef -> return its name --
-                { $_ -eq $SymTagUDT -or $_ -eq $SymTagEnum -or $_ -eq $SymTagTypedef } {
+                $SymTagEnum {
+                    $name = Get-TypeInfoName $mod $typeId
+                    #Write-Host "ENUM FOUND: TypeId=$typeId Name=$name"
+                    if ($name) { return "ENUM -> $name" }
+                    return "ENUM"
+                }
+
+                # -- UDT / Struct --
+                $SymTagUDT {
+                    $name = Get-TypeInfoName $mod $typeId
+
+                    if ($name) { return $name }
+                    return "UDT"
+                }
+
+                # -- Typedef: resolve underlying type --
+                $SymTagTypedef {
+                    $inner = Get-TypeInfoDword $mod $typeId $TI_GET_TYPE
+
+                    if ($null -ne $inner) {
+                        return Resolve-TypeName $mod $inner ($depth + 1)
+                    }
+
                     $name = Get-TypeInfoName $mod $typeId
                     if ($name) { return $name }
-                    # Typedef: resolve the underlying type
-                    if ($_ -eq $SymTagTypedef) {
-                        $inner = Get-TypeInfoDword $mod $typeId $TI_GET_TYPE
-                        if ($null -ne $inner) { return Resolve-TypeName $mod $inner ($depth + 1) }
-                    }
-                    return "UDT/Enum"
+
+                    return "TYPEDEF"
                 }
 
                 # -- Function type --
@@ -1658,7 +1980,11 @@ function Resolve-StructTree {
 
     # State
     $infoCache = @{}
-    $expanded  = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $enumCache = @{}
+
+    $expanded = [System.Collections.Generic.HashSet[string]]::new(
+        [System.StringComparer]::OrdinalIgnoreCase
+    )
     $stopSet   = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($st in $StopTypes) { [void]$stopSet.Add($st.TrimStart('_')) }
     $stats = @{ Types = 0; Fields = 0; Sections = 0; Skipped = 0 }
@@ -1666,9 +1992,22 @@ function Resolve-StructTree {
     # --- Helpers ---
     function Get-CachedInfo ([string]$clean) {
         if (-not $infoCache.ContainsKey($clean)) {
-            $infoCache[$clean] = @(Resolve-StructInfo -BinaryPath $FilePath -TypeName $clean 6>$null)
+            $infoCache[$clean] = @(Resolve-StructInfo -BinaryPath $FilePath -TypeName $clean -NoLog 6>$null)
         }
         return $infoCache[$clean]
+    }
+
+    function Get-CachedEnum ([string]$clean) {
+        if (-not $enumCache.ContainsKey($clean)) {
+            $enumCache[$clean] = @(
+                Resolve-EnumInfo `
+                    -BinaryPath $FilePath `
+                    -TypeName $clean `
+                    -NoLog
+            )
+        }
+
+        return $enumCache[$clean]
     }
 
     function Test-Scalar ([string]$name) {
@@ -1719,24 +2058,50 @@ function Resolve-StructTree {
 
             # Determine tag for this field
             $tag = ''
-            $childName = Get-ChildName $f.Type
-            if ($childName -and -not (Test-Scalar $childName)) {
-                $childFields = @(Get-CachedInfo $childName)
-                if ($childFields.Count -gt 0) {
-                    if ($expanded.Contains($childName)) {
-                        $tag = "  >> see above"
-                    } else {
-                        $tag = "  ($($childFields.Count) fields)"
-                        # Queue for expansion if not already queued
-                        [void]$pendingChildren.Add([PSCustomObject]@{
-                            Name       = $childName
-                            FieldCount = $childFields.Count
-                        })
+            $isEnum = $false
+            $enumMembers = @()
+
+            if ($f.Type -match '^ENUM\s*->\s*(.+)$') {
+                $isEnum = $true
+                $enumName = $Matches[1].Trim()
+                $enumMembers = @(Get-CachedEnum $enumName)
+
+                if ($enumMembers.Count -gt 0) {
+                    $tag = "  ($($enumMembers.Count) enum values)"
+                }
+            }
+
+            # Expand struct children only, not enums
+            if (-not $isEnum) {
+                $childName = Get-ChildName $f.Type
+
+                if ($childName -and -not (Test-Scalar $childName)) {
+                    $childFields = @(Get-CachedInfo $childName)
+
+                    if ($childFields.Count -gt 0) {
+                        if ($expanded.Contains($childName)) {
+                            $tag = "  >> see above"
+                        } else {
+                            $tag = "  ($($childFields.Count) fields)"
+
+                            [void]$pendingChildren.Add([PSCustomObject]@{
+                                Name       = $childName
+                                FieldCount = $childFields.Count
+                            })
+                        }
                     }
                 }
             }
 
+            # Print the field itself
             Write-Host "  ${connector}${offStr}`t${namePad}${sizePad}$($f.Type)${tag}"
+
+            # Print enum members beneath their owning field
+            if ($isEnum) {
+                foreach ($member in $enumMembers) {
+                    Write-Host "      $($member.Name) = $($member.Value) [$($member.Hex)]" -ForegroundColor DarkCyan
+                }
+            }
         }
 
         # Return unique children sorted by field count descending
@@ -11522,8 +11887,9 @@ try {
 
     # Resolve-SymbolRva  -FunctionName MiAllocateVirtualMemory
     # Resolve-SymbolName -Rva 6781248
+    # Resolve-EnumInfo -TypeName '_PS_PROTECTED_SIGNER' | Format-Table -AutoSize
     # Resolve-StructInfo -TypeName "KTHREAD" | Format-Table -AutoSize
-    # Resolve-StructTree -TypeName "KTHREAD" -MaxDepth 3
+    # Resolve-StructTree -TypeName "KTHREAD" -MaxDepth 9999
 
     # g_CiOptions Value
     $CiBase = Get-KernelModuleList | ? Name -EQ 'ci.dll' | select -ExpandProperty ImageBase
@@ -11724,7 +12090,7 @@ try {
     # Get Thread Info For Specific Process
     # Get-ThreadInfo -Handle $hFile -ProcessID $PID -Format
 
-    #Enum-ProcessHandles -Handle $hFile -ProcessId $Pid `
+    # Enum-ProcessHandles -Handle $hFile -ProcessId $Pid `
     #    -IncludeObjectInfo -IncludeBodyFields |
     #    Format-Table Handle, Type, Refs, Status, Detail -AutoSize
 }
