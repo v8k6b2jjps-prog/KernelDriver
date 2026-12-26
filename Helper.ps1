@@ -3299,6 +3299,8 @@ function Invoke-NtCall {
         [string]$Function,
         [Int64[]]$Values = @(),
         [Int64]$Rva = -1,
+        [Int64]$Sub = -1,
+        [Int64]$ImageBase = 0x180000000,
         [ValidateSet('Int64','Int32','Int8')][string]$Return = 'Int64'
     )
 
@@ -3311,7 +3313,10 @@ function Invoke-NtCall {
         @(
             @('null','null',[int],@()),
             @('LdrGetDllHandle',        'ntdll.dll',[int],@([IntPtr],[IntPtr],[IntPtr],[IntPtr].MakeByRefType())),
-            @('LdrGetProcedureAddress', 'ntdll.dll',[int],@([IntPtr],[IntPtr],[UInt32],[IntPtr].MakeByRefType()))
+            @('LdrGetProcedureAddress', 'ntdll.dll',[int],@([IntPtr],[IntPtr],[UInt32],[IntPtr].MakeByRefType())),
+            @('LdrLoadDll',             'ntdll.dll', [int], @([IntPtr],[IntPtr],[IntPtr],[IntPtr].MakeByRefType())),
+            @('RtlCreateUnicodeString', 'ntdll.dll', [byte], @([IntPtr],[IntPtr])),
+            @('RtlFreeUnicodeString',   'ntdll.dll', [Void],  @([IntPtr]))
         ) | % {
             $Module.DefinePInvokeMethod(($_[0]),($_[1]),22,1,[Type]($_[2]),[Type[]]($_[3]),1,3).SetImplementationFlags(128)
         }
@@ -3342,25 +3347,84 @@ public static class NtH {}
     $n = $Values.Length
     if ($n -gt 12) { throw "Max 12 params, got $n" }
 
-    # LdrGetDllHandle - UNICODE_STRING
-    $bp = [IntPtr]::Zero; $us = [IntPtr]::Zero
+    $hr = 0
+    $bp = [IntPtr]::Zero
+    $us = [IntPtr]::Zero
+    $base = [IntPtr]::Zero
+
     try {
-        $db = [Text.Encoding]::Unicode.GetBytes($Dll)
-        $bp = [Marshal]::AllocHGlobal($db.Length+2); [Marshal]::Copy($db,0,$bp,$db.Length); [Marshal]::WriteInt16($bp,$db.Length,0)
-        $us = Set-IntPtr -Size 16 -TypeSize ([Int16],[Int16],[Int32],[Int64]) -Values ([Int16]$db.Length,[Int16]($db.Length+2),0,$bp.ToInt64())
-        $base = [IntPtr]::Zero
-        [void]$NTApi::LdrGetDllHandle([IntPtr]::Zero,[IntPtr]::Zero,$us,[ref]$base)
+        $raw = [Text.Encoding]::Unicode.GetBytes($Dll)
+        $buf = New-Object byte[] ($raw.Length + 2)
+        [Array]::Copy($raw, $buf, $raw.Length)
+
+        $bp = Set-IntPtr -Data $buf
+        $us = Set-IntPtr -Size 16 -TypeSize ([Int64],[Int64]) -Values (0L, 0L)
+        $hr = $ntApi::RtlCreateUnicodeString($us, $bp)
+        if ($hr -ne 0) {
+            [void]$NTApi::LdrGetDllHandle([IntPtr]::Zero,[IntPtr]::Zero,$us,[ref]$base)
+        }
     }
     finally {
-        if ($us -ne [IntPtr]::Zero) { [Marshal]::FreeHGlobal($us) }
-        if ($bp -ne [IntPtr]::Zero) { [Marshal]::FreeHGlobal($bp) }
+        if ($hr -ne 0 -and $us -ne [IntPtr]::Zero) {
+            $ntApi::RtlFreeUnicodeString($us)
+        }
+        Release-IntPtr -handle $bp -Method NtHandle
+        Release-IntPtr -handle $us -Method NtHandle
     }
-    if ($base -eq [IntPtr]::Zero) { throw "DLL '$Dll' not loaded." }
 
-    if ($Rva -ge 0) {
-        $p = [IntPtr]($base.ToInt64() + $Rva)
+    $hr       = 0
+    $us       = [IntPtr]::Zero
+    $strPtr   = [IntPtr]::Zero
+    $FlagsPtr = [IntPtr]::Zero
+
+    if ($base -eq [IntPtr]::Zero) {
+        
+        $hr = 0
+        $us = [IntPtr]::Zero
+        $strPtr = [IntPtr]::Zero
+
+        # System32 Search, Case flag
+        $Flags = (0x00000800 -band 0x7f08) -bor 1 # 0x0801 (2049)
+
+        try {
+            $raw = [Text.Encoding]::Unicode.GetBytes($Dll)
+            $buf = New-Object byte[] ($raw.Length + 2)
+            [Array]::Copy($raw, $buf, $raw.Length)
+
+            $strPtr = Set-IntPtr -Data $buf
+            $us = Set-IntPtr -Size 16 -TypeSize ([Int64],[Int64]) -Values (0L, 0L)
+            $hr = $ntApi::RtlCreateUnicodeString($us, $strPtr)
+            if ($hr -eq 0) {
+                throw "RtlCreateUnicodeString failed for '$Dll'."
+            }
+
+            $FilePath = [IntPtr]::new($Flags)
+            $status = $ntApi::LdrLoadDll($FilePath, [IntPtr]::Zero, $us, [ref]$base)
+            if ($status -lt 0) {
+                throw ("LdrLoadDll failed for '$Dll' with NTSTATUS 0x{0:X8}" -f ($status -band 0xFFFFFFFF))
+            }
+        }
+        finally {
+            if ($hr -ne 0 -and $us -ne [IntPtr]::Zero) {
+                $ntApi::RtlFreeUnicodeString($us)
+            }
+            Release-IntPtr -handle $us -Method NtHandle
+            Release-IntPtr -handle $strPtr -Method NtHandle
+        }
     }
-    else {
+    if ($base -eq [IntPtr]::Zero) {
+        throw "DLL '$Dll' not loaded." 
+    }
+
+    if ($Sub -ge 0) {
+        $offset = $Sub - $ImageBase
+        if ($offset -lt 0) {
+            throw "Sub address (0x$($Sub.ToString('X'))) is below ImageBase (0x$($ImageBase.ToString('X')))."
+        }
+        $p = [IntPtr]($base.ToInt64() + $offset)
+    } elseif ($Rva -ge 0) {
+        $p = [IntPtr]($base.ToInt64() + $Rva)
+    } else {
         # LdrGetProcedureAddress - ANSI_STRING
         $fp = [IntPtr]::Zero; $as = [IntPtr]::Zero
         try {
@@ -3530,7 +3594,7 @@ public static class SysH {}
     $stubBytes = [byte[]]@(
         0x4C, 0x8B, 0xD1,                                           # mov r10, rcx
         0xB8,                                                       # mov eax, ...
-        $sysBytes[0], $sysBytes[1], $sysBytes[2], $sysBytes[3],     #   imm32 (little-endian)
+        $sysBytes[0], $sysBytes[1], $sysBytes[2], $sysBytes[3],     # imm32 (little-endian)
         0x0F, 0x05,                                                 # syscall
         0xC3                                                        # ret
     )
@@ -9440,7 +9504,7 @@ function Enum-FltMgrCallbacks {
 
     $FrameListRva = $null
     try {
-      $fltMgr = 'C:\Windows\System32\drivers\fltMgr.sys'
+        $fltMgr = 'C:\Windows\System32\drivers\fltMgr.sys'
         $Frame = Resolve-StructInfo $fltMgr -TypeName '_GLOBALS'  -NoLog | ? Name -eq FrameList
         $rList = Resolve-StructInfo $fltMgr -TypeName $Frame.Type -NoLog | ? Name -eq rList
         $FrameListRva = [Int64]$Frame.Offset + [Int64]$rList.Offset
