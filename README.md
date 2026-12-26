@@ -176,7 +176,8 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 | `Resolve-SymbolName` | Reverse of `Resolve-SymbolRva` -- resolves RVA or VA back to a symbol name via `SymFromAddr` using the same PE parse + PDB download core |
 | `Resolve-StructInfo` | Resolves struct fields from PDB — name, offset, size, type, bitfield position |
 | `Resolve-EnumInfo` | Resolves enum members and values (unwrapping typedefs) from PDB via dbghelp.dll (SymTagEnum, TI_FINDCHILDREN, TI_GET_VALUE) |
-| `Resolve-StructTree` | BFS-expands a struct tree from PDB, printing nested sub-structs with box-drawing, dedup, and configurable depth/stop-types |
+| `Resolve-StructTree` | BFS-expands a struct tree from PDB, printing nested sub-structs with box-drawing, dedup, and configurable depth/stop-types, Flat Style |
+| `Format-StructLayout` | BFS-expands a struct tree from PDB, printing nested sub-structs with box-drawing, dedup, and configurable depth/stop-types, Nested style |
 
 ### Object Namespace, Modules, Firmware
 
