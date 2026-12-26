@@ -5277,6 +5277,18 @@ function Scan-PrivilegesTables {
             $baseVa = [Int64]$lsaMod.BaseAddress
         }
 
+        $countRva = Resolve-SymbolRva -BinaryPath $BinaryPath -FunctionName LsapWellKnownPrivilegeCount
+        if ($countRva -ne $null) {
+            $targetVa = $baseVa + $countRva
+            $countRet = Read-ProcessMemory -Handle $Handle -ProcessId $procId -TargetAddress $targetVa -Size 4 | select -ExpandProperty Bytes
+            try {
+              $Count = [System.BitConverter]::ToInt32($countRet, 0)
+            } catch {}
+            if ($Count -ne $null) {
+              $span = $Count * $stride
+            }
+        }
+
         $targetVa = $baseVa + $rva
 
         $sw.Start()
