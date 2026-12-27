@@ -3846,15 +3846,33 @@ function Resolve-VaToModule {
     return "Unknown"
 }
 function Invoke-NtCall {
+    [CmdletBinding(DefaultParameterSetName = 'Dll')]
     param(
+        # Dll path
+        [Parameter(ParameterSetName = 'Dll')]
         [string]$Dll = 'ntdll.dll',
+        [Parameter(ParameterSetName = 'Dll')]
         [string]$Function,
-        [Int64[]]$Values = @(),
-        [Int64]$Rva = -1,
+        [Parameter(ParameterSetName = 'Dll')]
         [Int64]$Sub = -1,
+        [Parameter(ParameterSetName = 'Dll')]
+        [Int64]$Rva = -1,
+        [Parameter(ParameterSetName = 'Dll')]
         [Int64]$ImageBase = 0x180000000,
+
+        # Syscall path
+        [Parameter(Mandatory, ParameterSetName = 'SysName')]
+        [string]$Name,
+        [Parameter(Mandatory, ParameterSetName = 'SysID')]
+        [Int32]$ID = -1,
+        
+        # Shellcode path
+        [Parameter(Mandatory, ParameterSetName = 'ShellCode')]
         [byte[]]$Code,
-        [ValidateSet('Int8','Int32','Int64','IntPtr')]
+        
+        # Shared
+        [Int64[]]$Values = @(),
+        [ValidateSet('Int8','Int32','Int64','Intptr')]
         [string]$Return = 'Int64'
     )
 
@@ -3900,6 +3918,24 @@ public static class NtH {}
 
     $n = $Values.Length
     if ($n -gt 12) { throw "Max 12 params, got $n" }
+
+    if (![string]::IsNullOrEmpty($Name)) {
+      $ID = Get-SyscallMap -Filter $Name
+      if ($ID -lt 0) {
+        throw "No syscall found for '$Name'." 
+      }
+    }
+
+    if ($ID -ge 0) {
+        $sysBytes = [BitConverter]::GetBytes([Int32]$ID)
+        $Code = [byte[]]@(
+            0x4C, 0x8B, 0xD1,                                           # mov r10, rcx
+            0xB8,                                                       # mov eax, ...
+            $sysBytes[0], $sysBytes[1], $sysBytes[2], $sysBytes[3],     # imm32 (little-endian)
+            0x0F, 0x05,                                                 # syscall
+            0xC3                                                        # ret
+        )
+    }
 
     # -- ShellCode path: VirtualAlloc RWX -> copy -> delegate -> VirtualFree --
     if ($Code -and $Code.Length -gt 0) {
@@ -8022,7 +8058,8 @@ function Get-SyscallMap {
     #>
     [CmdletBinding()]
     param(
-        [switch]$Shadow
+        [switch]$Shadow,
+        [string]$Filter
     )
 
     $DllName = if ($Shadow) { 'win32u.dll' } else { 'ntdll.dll' }
@@ -8124,6 +8161,14 @@ function Get-SyscallMap {
             $index = if ($Shadow) { $syscallNum -band 0xFFF } else { $syscallNum }
 
             $map[$index] = $name
+
+            if (![string]::IsNullOrEmpty($Filter) -and $Filter -eq $name) {
+              return $syscallNum
+            }
+        }
+
+        if (![string]::IsNullOrEmpty($Filter)) {
+          return -1
         }
 
         Write-Verbose ("{0}: {1} Nt* syscall stubs mapped" -f $DllName, $map.Count)
