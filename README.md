@@ -296,6 +296,9 @@ try {
     
     # Job here
 
+    $ntMod  = Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe'
+    $ntBase = [Int64]$ntMod.ImageBase
+
     # CPUID, MSRs & KPCR/IDT/GDT/TSS
     # $cpuid = Invoke-Cpuid -Handle $hFile -FunctionId 0
     # $lstar = (Read-CpuMsr -Handle $hFile -MsrIndex 0xC0000082).Value
@@ -346,11 +349,30 @@ try {
     }
     #>
 
-    $ntMod  = Get-KernelModuleInfo -Handle $hFile -ModuleName 'ntoskrnl.exe'
-    $ntBase = [Int64]$ntMod.ImageBase
+    # Read TEB->ClientId
+    <#
+    # mov rax, qword ptr gs:[0x30] & Ret
+    $Code = 101,72,139,4,37,48,0,0,0,195
+    $TEB  = Invoke-NtCall -Code ($Code) -Return IntPtr
+    $RVA  = Resolve-StructInfo -TypeName 'TEB' -NoLog | ? Name -eq ClientId | select -ExpandProperty RVA
+    [String]::Format(
+        "  - TEB Value : {0}`n  - ProcessID : {1}`n  - ThreadID  : {2}", $TEB, 
+        ([Marshal]::ReadInt64($Teb, $RVA)), 
+        ([Marshal]::ReadInt64($Teb, ($RVA+8)))
+    )
+    Write-Host
+    #>
 
     # Invoke, Ring 3 <> Ring 0
     <#
+    # Shell Code Test: reads KUSER_SHARED_DATA usermode 0x7FFE0014
+    Start-Sleep -Seconds 1
+    # mov rax, qword ptr [0x7FFE0014]; ret
+    $scUserTime = 0x48, 0x8B, 0x04, 0x25, 0x14, 0x00, 0xFE, 0x7F, 0xC3
+    $rawTicks = Invoke-NtCall -Code $scUserTime -Return Int64
+    [DateTime]::FromFileTimeUtc($rawTicks)
+
+    Start-Sleep -Seconds 1
     # -- ntdll Test: ntdll!NtQuerySystemTime (JMP trampoline - RtlQuerySystemTime - reads KUSER_SHARED_DATA usermode 0x7FFE0014)
     $fnArgs  = ([Marshal]::AllocHGlobal(8)), 0L
     Invoke-NtCall -Dll ntdll.dll -Function NtQuerySystemTime -Values $fnArgs | Out-Null
@@ -409,11 +431,12 @@ try {
        ([BitConverter]::ToInt64($Ret.Bytes, 0)))
     #>
 
-    # Resolve-SymbolRva  -FunctionName MiAllocateVirtualMemory
-    # Resolve-SymbolName -Rva 6781248
-    # Resolve-EnumInfo -TypeName '_PS_PROTECTED_SIGNER' | Format-Table -AutoSize
-    # Resolve-StructInfo -TypeName "KTHREAD" | Format-Table -AutoSize
-    # Resolve-StructTree -TypeName "KTHREAD" -MaxDepth 9999
+    # Resolve-SymbolRva   -FunctionName MiAllocateVirtualMemory
+    # Resolve-SymbolName  -Rva 6781248
+    # Resolve-EnumInfo    -TypeName '_PS_PROTECTED_SIGNER' | Format-Table -AutoSize
+    # Resolve-StructInfo  -TypeName "KTHREAD" | Format-Table -AutoSize
+    # Resolve-StructTree  -TypeName "KTHREAD" -MaxDepth 5
+    # Format-StructLayout -TypeName "KTHREAD" -MaxDepth 5
 
     # g_CiOptions Value
     $CiBase = Get-KernelModuleList | ? Name -EQ 'ci.dll' | select -ExpandProperty ImageBase
@@ -447,6 +470,8 @@ try {
     # Enum Callbacks
     # Enum-Callback -Handle $hFile -Type Registry | Format-Table -AutoSize
     # $Callbacks = Enum-FltMgrCallbacks -Handle $hFile -IncludeFilterOps #-StepDebug
+
+    # Enum-FltMgrCallbacks -Handle $hFile -IncludeFilterOps #-StepDebug
 
     <#
     $Callbacks | Group-Object Frame, Filter, Instance, Scope, Slot, Flags, Callback, Module |
