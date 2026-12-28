@@ -9,26 +9,28 @@ try {
 catch {
     $Module = [AppDomain]::CurrentDomain.DefineDynamicAssembly("null", 1).DefineDynamicModule("KHApi", $False).DefineType("null")
     @(
-        @('null', 'null', [int], @()),  # Dummy, force an array
-        @('EnumDeviceDrivers',          'psapi.dll',    [bool],  @([IntPtr], [UInt32], [UInt32].MakeByRefType())),
-        @('NtCreateFile',               'ntdll.dll',    [int32], @([IntPtr].MakeByRefType(), [int32], [IntPtr], [IntPtr], [IntPtr], [int32], [int32], [int32], [int32], [IntPtr], [int32])),
-        @('DeviceIoControl',            'kernel32.dll', [bool],  @([IntPtr], [UInt32], [IntPtr], [UInt32], [IntPtr], [UInt32], [UInt32].MakeByRefType(), [IntPtr])),
-        @('NtDeviceIoControlFile',      'ntdll.dll',    [int32], @([IntPtr], [IntPtr], [IntPtr], [IntPtr], [IntPtr], [UInt32], [IntPtr], [UInt32], [IntPtr], [UInt32])),
-        @('NtWaitForSingleObject',      'ntdll.dll',    [int32], @([IntPtr], [bool], [IntPtr])),
-        @('RtlQueryModuleInformation',  'ntdll.dll',    [int32], @([UInt32].MakeByRefType(), [UInt32], [IntPtr])),
-        @('NtClose',                    'ntdll.dll',    [int32], @([IntPtr])),
-        @('CloseHandle',                'kernel32.dll', [bool],  @([IntPtr])),
-        @('SymInitialize',              'dbghelp.dll',  [bool],  @([IntPtr], [string], [bool])),
-        @('SymCleanup',                 'dbghelp.dll',  [bool],  @([IntPtr])),
-        @('SymLoadModuleEx',            'dbghelp.dll', [UInt64], @([IntPtr], [IntPtr], [string], [string], [UInt64], [UInt32], [IntPtr], [UInt32])),
-        @('SymFromName',                'dbghelp.dll', [bool],   @([IntPtr], [string], [IntPtr])),
-        @('SymFromAddr',                'dbghelp.dll', [bool],   @([IntPtr], [UInt64], [UInt64].MakeByRefType(), [IntPtr])),
-        @('SymGetTypeFromName',         'dbghelp.dll', [bool],   @([IntPtr], [UInt64], [string], [IntPtr])),
-        @('SymGetTypeInfo',             'dbghelp.dll', [bool],   @([IntPtr], [UInt64], [UInt32], [UInt32], [IntPtr])),
+        @('null', 'null', [int], @()),
+        @('EnumDeviceDrivers',          'psapi.dll',    [bool],   @([IntPtr], [UInt32], [UInt32].MakeByRefType())),
+        @('NtCreateFile',               'ntdll.dll',    [int32],  @([IntPtr].MakeByRefType(), [int32], [IntPtr], [IntPtr], [IntPtr], [int32], [int32], [int32], [int32], [IntPtr], [int32])),
+        @('DeviceIoControl',            'kernel32.dll', [bool],   @([IntPtr], [UInt32], [IntPtr], [UInt32], [IntPtr], [UInt32], [UInt32].MakeByRefType(), [IntPtr])),
+        @('NtDeviceIoControlFile',      'ntdll.dll',    [int32],  @([IntPtr], [IntPtr], [IntPtr], [IntPtr], [IntPtr], [UInt32], [IntPtr], [UInt32], [IntPtr], [UInt32])),
+        @('NtWaitForSingleObject',      'ntdll.dll',    [int32],  @([IntPtr], [bool], [IntPtr])),
+        @('RtlQueryModuleInformation',  'ntdll.dll',    [int32],  @([UInt32].MakeByRefType(), [UInt32], [IntPtr])),
+        @('NtClose',                    'ntdll.dll',    [int32],  @([IntPtr])),
+        @('CloseHandle',                'kernel32.dll', [bool],   @([IntPtr])),
+        @('OpenProcess',                'kernel32.dll', [IntPtr], @([UInt32], [bool], [UInt32])),
+        @('SymInitialize',              'dbghelp.dll',  [bool],   @([IntPtr], [string], [bool])),
+        @('SymCleanup',                 'dbghelp.dll',  [bool],   @([IntPtr])),
+        @('SymLoadModuleEx',            'dbghelp.dll',  [UInt64], @([IntPtr], [IntPtr], [string], [string], [UInt64], [UInt32], [IntPtr], [UInt32])),
+        @('SymFromName',                'dbghelp.dll',  [bool],   @([IntPtr], [string], [IntPtr])),
+        @('SymFromAddr',                'dbghelp.dll',  [bool],   @([IntPtr], [UInt64], [UInt64].MakeByRefType(), [IntPtr])),
+        @('SymGetTypeFromName',         'dbghelp.dll',  [bool],   @([IntPtr], [UInt64], [string], [IntPtr])),
+        @('SymGetTypeInfo',             'dbghelp.dll',  [bool],   @([IntPtr], [UInt64], [UInt32], [UInt32], [IntPtr])),
         @('VirtualAlloc',               'kernel32.dll', [IntPtr], @([IntPtr], [IntPtr], [UInt32], [UInt32])),
         @('VirtualFree',                'kernel32.dll', [bool],   @([IntPtr], [IntPtr], [UInt32])),
-        @('NtAllocateVirtualMemory',    'ntdll.dll',    [Int32], @([IntPtr],[IntPtr].MakeByRefType(),[IntPtr],[IntPtr].MakeByRefType(),[Int32],[Int32])),
-        @('NtFreeVirtualMemory',        'ntdll.dll',    [Int32], @([IntPtr],[IntPtr].MakeByRefType(),[IntPtr].MakeByRefType(),[Int32]))
+        @('NtAllocateVirtualMemory',    'ntdll.dll',    [Int32],  @([IntPtr],[IntPtr].MakeByRefType(),[IntPtr],[IntPtr].MakeByRefType(),[Int32],[Int32])),
+        @('NtFreeVirtualMemory',        'ntdll.dll',    [Int32],  @([IntPtr],[IntPtr].MakeByRefType(),[IntPtr].MakeByRefType(),[Int32])),
+        @('MiniDumpWriteDump',          'DbgHelp.dll',  [bool],   @([IntPtr], [Int32], [IntPtr], [Int32], [IntPtr], [IntPtr], [IntPtr]))
     ) | % {
         $Module.DefinePInvokeMethod(($_[0]), ($_[1]), 22, 1, [Type]($_[2]), [Type[]]($_[3]), 1, 3).SetImplementationFlags(128)
     }
@@ -5635,8 +5637,10 @@ function Find-PsProtectionOffset {
 }
 function Get-ProcessProtection {
     param(
-        [Parameter(Mandatory)][IntPtr]$Handle,
-        [Parameter(Mandatory)][Int32]$ProcessId
+        [Parameter(Mandatory)]
+        [IntPtr]$Handle,
+        [Parameter(Mandatory)]
+        [Int32]$ProcessId
     )
     Assert-KernelHandle $Handle
 
@@ -6373,6 +6377,550 @@ function Invoke-UnhookProcess {
         if ($ownHandle) {
             Release-IntPtr $Handle -Method NtHandle
         }
+    }
+}
+
+#Dump->PE
+function Resolve-ProcessDump {
+<#
+.SYNOPSIS
+    Extracts a module from a minidump and reconstructs it as a PE file with resolved imports for IDA Pro.
+
+.DESCRIPTION
+    Dumps a process via MiniDumpWriteDump (using KHNtApi from KernelHelper.ps1), then parses the
+    minidump to extract a module image, patches section headers for memory layout, builds an export
+    map from all loaded modules, performs heuristic IAT scanning, and writes a .nimport section so
+    IDA Pro can resolve import names.
+
+    Requires KHNtApi (from KernelHelper.ps1) to be loaded in the current session for OpenProcess,
+    MiniDumpWriteDump, and CloseHandle.
+
+.PARAMETER ProcessName
+    Name of the process to dump (without .exe). Mutually exclusive with -DumpPath.
+
+.PARAMETER ProcessId
+    PID of the process to dump. Mutually exclusive with -DumpPath and -ProcessName.
+
+.PARAMETER DumpPath
+    Path to an existing minidump file. Skips the dump step. Mutually exclusive with -ProcessName/-ProcessId.
+
+.PARAMETER OutPath
+    Output PE file path. When -DumpAll is used, this is the output directory (created if needed).
+
+.PARAMETER ModuleName
+    Name of the module to extract (e.g. 'lsasrv.dll'). If omitted, extracts the main executable.
+    Ignored when -DumpAll is used.
+
+.PARAMETER DumpAll
+    Extract ALL user-mode modules from the process. Each module is saved as
+    <shortname>_unpacked.<ext> in the -OutPath directory.
+
+.EXAMPLE
+    ConvertFrom-Minidump -ProcessName lsass -OutPath C:\out\lsasrv.dll -ModuleName lsasrv.dll
+
+.EXAMPLE
+    ConvertFrom-Minidump -DumpPath C:\dumps\lsass.dmp -OutPath C:\out\lsass.exe
+
+.EXAMPLE
+    ConvertFrom-Minidump -ProcessName lsass -OutPath C:\out\lsass_modules -DumpAll
+#>
+    [CmdletBinding(DefaultParameterSetName = 'ByName')]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'ByName', Position = 0)]
+        [string]$ProcessName,
+
+        [Parameter(Mandatory, ParameterSetName = 'ByPid')]
+        [int]$ProcessId,
+
+        [Parameter(Mandatory, ParameterSetName = 'ByDump')]
+        [string]$DumpPath,
+
+        [Parameter(Mandatory)]
+        [string]$OutPath,
+
+        [string]$ModuleName,
+
+        [switch]$DumpAll
+    )
+
+    # --- Resolve KHNtApi from caller scope ---
+    if (-not $KHNtApi) {
+        $KHNtApi = Get-Variable -Name KHNtApi -Scope 1 -ValueOnly -ErrorAction SilentlyContinue
+    }
+    if (-not $KHNtApi) { throw 'KHNtApi not found. Load KernelHelper.ps1 first.' }
+
+    # --- Compile IAT scanner (once per session) ---
+    if (-not ([System.Management.Automation.PSTypeName]'IatScanner').Type) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+
+public class IatScanner {
+    public static List<Tuple<int, List<Tuple<ulong, int>>>> Scan(
+        byte[] image, HashSet<ulong> exportVAs, int[] secVAs, int[] secVSizes, int numSec, bool is64)
+    {
+        int ptrSz = is64 ? 8 : 4;
+        var blocks = new List<Tuple<int, List<Tuple<ulong, int>>>>();
+
+        for (int s = 0; s < numSec; s++) {
+            int secVA  = secVAs[s];
+            int secVSz = secVSizes[s];
+            var cur = new List<Tuple<ulong, int>>();
+            int blkStart = -1;
+            int misses = 0;
+
+            for (int off = 0; off <= secVSz - ptrSz; off += ptrSz) {
+                int rva = secVA + off;
+                if (rva + ptrSz > image.Length) break;
+
+                ulong val = is64
+                    ? BitConverter.ToUInt64(image, rva)
+                    : BitConverter.ToUInt32(image, rva);
+
+                if (exportVAs.Contains(val)) {
+                    if (blkStart < 0) blkStart = rva;
+                    misses = 0;
+                    cur.Add(Tuple.Create(val, rva));
+                } else if (val == 0 && cur.Count > 0) {
+                    if (cur.Count >= 2) blocks.Add(Tuple.Create(blkStart, cur));
+                    cur = new List<Tuple<ulong, int>>();
+                    blkStart = -1; misses = 0;
+                } else {
+                    misses++;
+                    if (misses > 1 && cur.Count > 0) {
+                        if (cur.Count >= 2) blocks.Add(Tuple.Create(blkStart, cur));
+                        cur = new List<Tuple<ulong, int>>();
+                        blkStart = -1; misses = 0;
+                    }
+                }
+            }
+            if (cur.Count >= 2) blocks.Add(Tuple.Create(blkStart, cur));
+        }
+        return blocks;
+    }
+}
+'@
+    }
+
+    # =============================================
+    #  STEP 1 — Create or load minidump
+    # =============================================
+
+    $tempDmp = $null
+
+    if ($PSCmdlet.ParameterSetName -ne 'ByDump') {
+        # Resolve PID
+        if ($PSCmdlet.ParameterSetName -eq 'ByName') {
+            $proc = Get-Process -Name $ProcessName -ErrorAction Stop | Select-Object -First 1
+            if (-not $proc) { throw "Process '$ProcessName' not found." }
+            $ProcessId = [int]$proc.Id
+        }
+        Write-Host "[*] Target PID: $ProcessId"
+
+        $PROCESS_QUERY_INFORMATION = 0x0400
+        $PROCESS_VM_READ           = 0x0010
+        $MiniDumpWithFullMemory    = 2
+
+        $hProc = $KHNtApi::OpenProcess(
+            ($PROCESS_QUERY_INFORMATION -bor $PROCESS_VM_READ), $false, [uint32]$ProcessId)
+        if ($hProc -eq [IntPtr]::Zero) {
+            throw "OpenProcess failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+        }
+
+        $tempDmp = [IO.Path]::GetTempFileName() -replace '\.tmp$', '.dmp'
+        $fs = [IO.FileStream]::new($tempDmp, [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite)
+        $hFile = $fs.SafeFileHandle.DangerousGetHandle()
+
+        $ok = $KHNtApi::MiniDumpWriteDump(
+            $hProc, $ProcessId, $hFile,
+            $MiniDumpWithFullMemory,
+            [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
+
+        $fs.Close()
+        $KHNtApi::CloseHandle($hProc) | Out-Null
+
+        if (-not $ok) {
+            throw "MiniDumpWriteDump failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+        }
+
+        $DumpPath = $tempDmp
+        Write-Host "[+] Dump created: $DumpPath  ($([math]::Round((Get-Item $DumpPath).Length/1MB,1)) MB)"
+    }
+
+    try {
+        # =============================================
+        #  STEP 2 — Parse minidump & extract module
+        # =============================================
+
+        $dmpBytes = [IO.File]::ReadAllBytes($DumpPath)
+        $ms = [IO.MemoryStream]::new($dmpBytes)
+        $r  = [IO.BinaryReader]::new($ms)
+
+        # Header
+        $sig = $r.ReadUInt32()
+        if ($sig -ne 0x504D444D) { throw "Not a valid minidump (sig=0x$($sig.ToString('X')))" }
+        $r.ReadUInt16() | Out-Null; $r.ReadUInt16() | Out-Null
+        $numStreams   = $r.ReadUInt32()
+        $streamDirRva = $r.ReadUInt32()
+
+        # Find streams
+        $moduleListRva = 0; $memory64ListRva = 0
+        for ($i = 0; $i -lt $numStreams; $i++) {
+            $ms.Position = $streamDirRva + ($i * 12)
+            $sType = $r.ReadUInt32(); $r.ReadUInt32() | Out-Null; $sRva = $r.ReadUInt32()
+            if ($sType -eq 4) { $moduleListRva   = $sRva }
+            if ($sType -eq 9) { $memory64ListRva = $sRva }
+        }
+        if ($moduleListRva   -eq 0) { throw 'No ModuleListStream' }
+        if ($memory64ListRva -eq 0) { throw 'No Memory64ListStream' }
+
+        # Module list
+        $ms.Position = $moduleListRva
+        $numModules  = $r.ReadUInt32()
+
+        $modules = [System.Collections.Generic.List[PSCustomObject]]::new()
+        for ($i = 0; $i -lt $numModules; $i++) {
+            $ms.Position = $moduleListRva + 4 + ($i * 108)
+            $baseAddr  = $r.ReadUInt64()
+            $imageSize = $r.ReadUInt32()
+            $r.ReadUInt32() | Out-Null; $r.ReadUInt32() | Out-Null
+            $nameRva = $r.ReadUInt32()
+            $ms.Position = $nameRva
+            $nameLen   = $r.ReadUInt32()
+            $nameBytes = $r.ReadBytes($nameLen)
+            $name = [Text.Encoding]::Unicode.GetString($nameBytes).TrimEnd("`0")
+            $modules.Add([PSCustomObject]@{
+                Base = $baseAddr; Size = $imageSize
+                Name = $name; ShortName = [IO.Path]::GetFileName($name)
+            })
+        }
+
+        # Select target(s)
+        if ($DumpAll) {
+            # DumpAll — OutPath is a directory
+            if (-not (Test-Path $OutPath)) { New-Item -ItemType Directory -Path $OutPath -Force | Out-Null }
+            $targets = [System.Collections.Generic.List[PSCustomObject]]::new()
+            foreach ($mod in $modules) {
+                if ([int64]$mod.Base -lt 0) { continue }  # skip kernel-space
+                $targets.Add($mod)
+            }
+            Write-Host "[*] DumpAll: $($targets.Count) user-mode modules to extract"
+        } else {
+            if ($ModuleName) {
+                $target = $modules | Where-Object { $_.ShortName -ieq $ModuleName } | Select-Object -First 1
+                if (-not $target) { throw "Module '$ModuleName' not found in dump" }
+            } else {
+                $target = $modules[0]
+            }
+            $targets = [System.Collections.Generic.List[PSCustomObject]]::new()
+            $targets.Add($target)
+            Write-Host "[*] Module: $($target.ShortName) @ 0x$($target.Base.ToString('X'))  Size=0x$($target.Size.ToString('X'))"
+        }
+
+        # Memory64 ranges
+        $ms.Position = $memory64ListRva
+        $numRanges = $r.ReadUInt64()
+        $baseRva64 = $r.ReadUInt64()
+
+        $memRanges = [System.Collections.Generic.List[PSCustomObject]]::new()
+        for ($i = 0; $i -lt $numRanges; $i++) {
+            $memRanges.Add([PSCustomObject]@{
+                Start = $r.ReadUInt64(); Size = $r.ReadUInt64(); FileOffset = [uint64]0
+            })
+        }
+        $fileOff = $baseRva64
+        for ($i = 0; $i -lt $memRanges.Count; $i++) {
+            $memRanges[$i].FileOffset = $fileOff
+            $fileOff += $memRanges[$i].Size
+        }
+
+        # ReadVirtual (cross-range)
+        $ReadVirtual = {
+            param([uint64]$VA, [int]$Length)
+            $buf = [byte[]]::new($Length)
+            $bytesRead = 0; $curVA = $VA
+            while ($bytesRead -lt $Length) {
+                $found = $false
+                foreach ($mr in $memRanges) {
+                    $mrEnd = $mr.Start + $mr.Size
+                    if ($curVA -ge $mr.Start -and $curVA -lt $mrEnd) {
+                        $avail  = [int][Math]::Min($mrEnd - $curVA, $Length - $bytesRead)
+                        $srcOff = [long]($mr.FileOffset + ($curVA - $mr.Start))
+                        [Array]::Copy($dmpBytes, $srcOff, $buf, $bytesRead, $avail)
+                        $bytesRead += $avail; $curVA += $avail; $found = $true; break
+                    }
+                }
+                if (-not $found) {
+                    $skip = [int][Math]::Min(0x1000, $Length - $bytesRead)
+                    $bytesRead += $skip; $curVA += $skip
+                }
+            }
+            return $buf
+        }
+
+        # =============================================
+        #  STEP 3 — Build export map from all modules (once)
+        # =============================================
+
+        $exportMap = @{}
+
+        foreach ($mod in $modules) {
+            if ([int64]$mod.Base -lt 0) { continue }
+
+            $hdr = & $ReadVirtual $mod.Base 4096
+            if (-not $hdr -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) { continue }
+            if ($hdr -isnot [byte[]]) { $hdr = [byte[]]$hdr }
+
+            $elf = [BitConverter]::ToInt32($hdr, 0x3C)
+            if ($elf -lt 0 -or $elf -gt 3800) { continue }
+            $ohOff = $elf + 24
+            $mg    = [BitConverter]::ToUInt16($hdr, $ohOff)
+            $m64   = ($mg -eq 0x20B)
+
+            $edOff  = if ($m64) { $ohOff + 112 } else { $ohOff + 96 }
+            $edRva  = [BitConverter]::ToUInt32($hdr, $edOff)
+            $edSize = [BitConverter]::ToUInt32($hdr, $edOff + 4)
+            if ($edRva -eq 0) { continue }
+
+            $edReadSize = [Math]::Min($edSize + 0x20000, $mod.Size - $edRva)
+            if ($edReadSize -lt 40) { continue }
+            $edData = & $ReadVirtual ($mod.Base + $edRva) $edReadSize
+            if (-not $edData -or $edData.Length -lt 40) { continue }
+            if ($edData -isnot [byte[]]) { $edData = [byte[]]$edData }
+
+            $numFuncs = [BitConverter]::ToUInt32($edData, 20)
+            $numNames = [BitConverter]::ToUInt32($edData, 24)
+            $funcRva  = [BitConverter]::ToUInt32($edData, 28) - $edRva
+            $nameRva  = [BitConverter]::ToUInt32($edData, 32) - $edRva
+            $ordRva   = [BitConverter]::ToUInt32($edData, 36) - $edRva
+            $ordBase  = [BitConverter]::ToUInt32($edData, 16)
+
+            if ($funcRva -lt 0 -or $nameRva -lt 0 -or $ordRva -lt 0) { continue }
+
+            $ordToName = @{}
+            for ($n = 0; $n -lt $numNames; $n++) {
+                $no = $nameRva + ($n * 4); $oo = $ordRva + ($n * 2)
+                if (($no + 4) -gt $edData.Length -or ($oo + 2) -gt $edData.Length) { break }
+                $fnRva  = [BitConverter]::ToUInt32($edData, $no) - $edRva
+                $ordIdx = [BitConverter]::ToUInt16($edData, $oo)
+                if ($fnRva -gt 0 -and $fnRva -lt $edData.Length) {
+                    $end = $fnRva
+                    while ($end -lt $edData.Length -and $edData[$end] -ne 0) { $end++ }
+                    $ordToName[$ordIdx] = [Text.Encoding]::ASCII.GetString($edData, $fnRva, $end - $fnRva)
+                }
+            }
+
+            for ($f = 0; $f -lt $numFuncs; $f++) {
+                $fo = $funcRva + ($f * 4)
+                if (($fo + 4) -gt $edData.Length) { break }
+                $fRva = [BitConverter]::ToUInt32($edData, $fo)
+                if ($fRva -eq 0) { continue }
+                if ($fRva -ge $edRva -and $fRva -lt ($edRva + $edSize)) { continue }
+                $runtimeVA = $mod.Base + $fRva
+                $funcName  = if ($ordToName.ContainsKey($f)) { $ordToName[$f] } else { $null }
+                $exportMap[$runtimeVA] = @($mod.ShortName, $funcName, ($f + $ordBase))
+            }
+        }
+        Write-Host "[+] Export map: $($exportMap.Count) functions from $numModules modules"
+
+        $exportSet = [System.Collections.Generic.HashSet[uint64]]::new()
+        foreach ($k in $exportMap.Keys) { [void]$exportSet.Add([uint64]$k) }
+
+        # =============================================
+        #  STEP 4 — Process each target module
+        # =============================================
+
+        $successCount = 0
+        $failCount    = 0
+
+        foreach ($tgt in $targets) {
+            $modLabel = $tgt.ShortName
+            if ($DumpAll) { Write-Host "`n[*] ($($successCount + $failCount + 1)/$($targets.Count)) $modLabel @ 0x$($tgt.Base.ToString('X'))  Size=0x$($tgt.Size.ToString('X'))" }
+
+            # Read module image from dump
+            $imageBytes = & $ReadVirtual $tgt.Base $tgt.Size
+            if ($imageBytes[0] -ne 0x4D -or $imageBytes[1] -ne 0x5A) {
+                if ($DumpAll) { Write-Host "    [-] No MZ header — skipped"; $failCount++; continue }
+                else          { throw 'Module image has no MZ header' }
+            }
+
+            # --- Parse PE & patch section headers ---
+            $dosE_lfanew = [BitConverter]::ToInt32($imageBytes, 0x3C)
+            if ($dosE_lfanew -lt 0 -or $dosE_lfanew -gt ($imageBytes.Length - 4)) {
+                if ($DumpAll) { Write-Host "    [-] Invalid e_lfanew — skipped"; $failCount++; continue }
+                else          { throw 'Invalid e_lfanew' }
+            }
+            $ntSig = [BitConverter]::ToUInt32($imageBytes, $dosE_lfanew)
+            if ($ntSig -ne 0x00004550) {
+                if ($DumpAll) { Write-Host "    [-] Invalid PE signature — skipped"; $failCount++; continue }
+                else          { throw 'Invalid PE signature' }
+            }
+
+            $fileHeaderOff = $dosE_lfanew + 4
+            $numSections   = [BitConverter]::ToUInt16($imageBytes, $fileHeaderOff + 2)
+            $optHeaderSize = [BitConverter]::ToUInt16($imageBytes, $fileHeaderOff + 16)
+            $optHeaderOff  = $fileHeaderOff + 20
+            $magic         = [BitConverter]::ToUInt16($imageBytes, $optHeaderOff)
+            $is64          = ($magic -eq 0x20B)
+            $iatEntrySize  = if ($is64) { 8 } else { 4 }
+
+            $sectionTableOff = $optHeaderOff + $optHeaderSize
+            for ($s = 0; $s -lt $numSections; $s++) {
+                $so = $sectionTableOff + ($s * 40)
+                $vsize = [BitConverter]::ToUInt32($imageBytes, $so + 8)
+                $va    = [BitConverter]::ToUInt32($imageBytes, $so + 12)
+                $rawSz = [BitConverter]::ToUInt32($imageBytes, $so + 16)
+                [Array]::Copy([BitConverter]::GetBytes([uint32][Math]::Max($vsize, $rawSz)), 0, $imageBytes, $so + 16, 4)
+                [Array]::Copy([BitConverter]::GetBytes([uint32]$va), 0, $imageBytes, $so + 20, 4)
+            }
+
+            # --- Heuristic IAT scan & .nimport ---
+            $importDirOff = if ($is64) { $optHeaderOff + 120 } else { $optHeaderOff + 104 }
+
+            $secVAs    = [int[]]::new($numSections)
+            $secVSizes = [int[]]::new($numSections)
+            for ($s = 0; $s -lt $numSections; $s++) {
+                $so = $sectionTableOff + ($s * 40)
+                $secVAs[$s]    = [BitConverter]::ToUInt32($imageBytes, $so + 12)
+                $secVSizes[$s] = [BitConverter]::ToUInt32($imageBytes, $so + 8)
+            }
+
+            $rawBlocks = [IatScanner]::Scan($imageBytes, $exportSet, $secVAs, $secVSizes, $numSections, $is64)
+
+            # Convert to PS-friendly & group by DLL
+            $dllImports = [ordered]@{}
+            foreach ($rb in $rawBlocks) {
+                foreach ($e in $rb.Item2) {
+                    $resolved = $exportMap[$e.Item1]
+                    $dll = $resolved[0]
+                    if (-not $dllImports.Contains($dll)) {
+                        $dllImports[$dll] = [System.Collections.Generic.List[object[]]]::new()
+                    }
+                    $dllImports[$dll].Add(@($resolved[1], $resolved[2], $e.Item2))
+                }
+            }
+
+            $totalImports = 0
+            foreach ($v in $dllImports.Values) { $totalImports += $v.Count }
+            Write-Host "    [+] IAT: $totalImports imports from $($dllImports.Count) DLLs"
+
+            if ($dllImports.Count -gt 0) {
+                # Layout .nimport
+                $descTableSize = ($dllImports.Count + 1) * 20
+                $iltSize = 0; $dllNameSize = 0; $hintNameSize = 0
+
+                foreach ($dll in $dllImports.Keys) {
+                    $dllNameSize += $dll.Length + 1
+                    $iltSize += ($dllImports[$dll].Count + 1) * $iatEntrySize
+                    foreach ($f in $dllImports[$dll]) {
+                        if ($f[0]) {
+                            $hintNameSize += 2 + $f[0].Length + 1
+                            if ($hintNameSize % 2 -ne 0) { $hintNameSize++ }
+                        }
+                    }
+                }
+
+                $nimportSize = [Math]::Ceiling(($descTableSize + $iltSize + $dllNameSize + $hintNameSize) / 0x1000) * 0x1000
+
+                $lastSecOff = $sectionTableOff + (($numSections - 1) * 40)
+                $lastSecVA  = [BitConverter]::ToUInt32($imageBytes, $lastSecOff + 12)
+                $lastSecVSz = [BitConverter]::ToUInt32($imageBytes, $lastSecOff + 8)
+                $nimportVA  = [Math]::Ceiling(($lastSecVA + $lastSecVSz) / 0x1000) * 0x1000
+
+                # Build .nimport data
+                $nimport = [byte[]]::new($nimportSize)
+                $curIlt  = $descTableSize
+                $curName = $descTableSize + $iltSize
+                $curHN   = $curName + $dllNameSize
+                $descIdx = 0
+
+                foreach ($dll in $dllImports.Keys) {
+                    $funcs = $dllImports[$dll]
+                    $iltRvaForDesc = $nimportVA + $curIlt
+
+                    foreach ($f in $funcs) {
+                        if ($f[0]) {
+                            $hnRva = [uint64]($nimportVA + $curHN)
+                            if ($is64) { [Array]::Copy([BitConverter]::GetBytes($hnRva), 0, $nimport, $curIlt, 8) }
+                            else       { [Array]::Copy([BitConverter]::GetBytes([uint32]$hnRva), 0, $nimport, $curIlt, 4) }
+                            $curIlt += $iatEntrySize
+
+                            [Array]::Copy([BitConverter]::GetBytes([uint16]$f[1]), 0, $nimport, $curHN, 2)
+                            $curHN += 2
+                            $nb = [Text.Encoding]::ASCII.GetBytes($f[0])
+                            [Array]::Copy($nb, 0, $nimport, $curHN, $nb.Length)
+                            $curHN += $nb.Length + 1
+                            if ($curHN % 2 -ne 0) { $curHN++ }
+                        } else {
+                            $ordVal = if ($is64) { [uint64]$f[1] -bor 0x8000000000000000 }
+                                      else       { [uint32]$f[1] -bor 0x80000000 }
+                            if ($is64) { [Array]::Copy([BitConverter]::GetBytes($ordVal), 0, $nimport, $curIlt, 8) }
+                            else       { [Array]::Copy([BitConverter]::GetBytes([uint32]$ordVal), 0, $nimport, $curIlt, 4) }
+                            $curIlt += $iatEntrySize
+                        }
+                    }
+                    $curIlt += $iatEntrySize  # null terminator
+
+                    $dllNameRva = $nimportVA + $curName
+                    $db = [Text.Encoding]::ASCII.GetBytes($dll)
+                    [Array]::Copy($db, 0, $nimport, $curName, $db.Length)
+                    $curName += $db.Length + 1
+
+                    $dOff = $descIdx * 20
+                    [Array]::Copy([BitConverter]::GetBytes([uint32]$iltRvaForDesc), 0, $nimport, $dOff, 4)
+                    [Array]::Copy([BitConverter]::GetBytes([uint32]$dllNameRva),    0, $nimport, $dOff + 12, 4)
+                    [Array]::Copy([BitConverter]::GetBytes([uint32]$funcs[0][2]),   0, $nimport, $dOff + 16, 4)
+                    $descIdx++
+                }
+
+                # Assemble final image
+                $finalSize = [Math]::Max($imageBytes.Length, $nimportVA + $nimportSize)
+                $newImage  = [byte[]]::new($finalSize)
+                [Array]::Copy($imageBytes, 0, $newImage, 0, $imageBytes.Length)
+                [Array]::Copy($nimport, 0, $newImage, $nimportVA, $nimportSize)
+
+                # .nimport section header
+                $newSecOff = $sectionTableOff + ($numSections * 40)
+                [Array]::Copy([Text.Encoding]::ASCII.GetBytes('.nimport'), 0, $newImage, $newSecOff, 8)
+                [Array]::Copy([BitConverter]::GetBytes([uint32]$nimportSize), 0, $newImage, $newSecOff + 8,  4)
+                [Array]::Copy([BitConverter]::GetBytes([uint32]$nimportVA),   0, $newImage, $newSecOff + 12, 4)
+                [Array]::Copy([BitConverter]::GetBytes([uint32]$nimportSize), 0, $newImage, $newSecOff + 16, 4)
+                [Array]::Copy([BitConverter]::GetBytes([uint32]$nimportVA),   0, $newImage, $newSecOff + 20, 4)
+                [Array]::Copy([BitConverter]::GetBytes([int32]0xE0000060),    0, $newImage, $newSecOff + 36, 4)
+
+                # Update PE headers
+                [Array]::Copy([BitConverter]::GetBytes([uint16]($numSections + 1)), 0, $newImage, $fileHeaderOff + 2, 2)
+                [Array]::Copy([BitConverter]::GetBytes([uint32]($nimportVA + $nimportSize)), 0, $newImage, $optHeaderOff + 56, 4)
+                [Array]::Copy([BitConverter]::GetBytes([uint32]$nimportVA),       0, $newImage, $importDirOff, 4)
+                [Array]::Copy([BitConverter]::GetBytes([uint32]$descTableSize),   0, $newImage, $importDirOff + 4, 4)
+
+                $imageBytes = $newImage
+            }
+
+            # --- Write output ---
+            if ($DumpAll) {
+                $ext = [IO.Path]::GetExtension($modLabel)
+                if (-not $ext) { $ext = '.dll' }
+                $baseName = [IO.Path]::GetFileNameWithoutExtension($modLabel)
+                $outFile  = Join-Path $OutPath "${baseName}_unpacked${ext}"
+            } else {
+                $outFile = $OutPath
+            }
+
+            [IO.File]::WriteAllBytes($outFile, $imageBytes)
+            $outSize = (Get-Item $outFile).Length
+            Write-Host "    [+] Written: $outFile  ($([math]::Round($outSize/1KB,1)) KB)"
+            $successCount++
+        }
+
+        if ($DumpAll) {
+            Write-Host "`n[+] Done: $successCount modules extracted, $failCount skipped -> $OutPath"
+        }
+
+    } finally {
+        $r.Dispose()
+        $ms.Dispose()
+        if ($tempDmp -and (Test-Path $tempDmp)) { Remove-Item $tempDmp -Force }
     }
 }
 #endregion
@@ -13184,6 +13732,16 @@ try {
     # Set-ProcessProtection -Handle $hFile -ProcessId $PID -Signer WinTcb -Type PP
 
     # <<<<<<<<<<
+
+    # Dump Loaded Process or A Module
+    <#
+    $ProcID   = (Get-Process -Name lsass).ID
+    $ProcSign = Get-ProcessProtection -Handle $hFile -ProcessId $ProcID
+    Set-ProcessProtection -Handle $hFile -ProcessId $ProcID -Signer None -Type None -NoLog | Out-Null
+    #Resolve-ProcessDump-ProcessId $ProcID -OutPath "C:\Users\Administrator\Desktop\lsass_modules" -DumpAll
+    #Resolve-ProcessDump -ProcessId $ProcID -OutPath "C:\Users\Administrator\Desktop\lsasrv_unpacked.dll" -ModuleName lsasrv.dll
+    Set-ProcessProtection -Handle $hFile -ProcessId $ProcID -Signer $ProcSign.Signer -Type $ProcSign.Type -NoLog | Out-Null
+    #>
 
     # Unhook Process Ntdll calls
     # Invoke-UnhookProcess -Handle $hFile -ProcessId $PID

@@ -118,6 +118,7 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 - **Unhooking:** scan or restore hooked `ntdll.dll` syscall stubs in any process via physical-memory patching (160+ Nt functions)
 - **PDB Symbols:** PE CodeView parsing, PDB download from Microsoft Symbol Server, symbol RVA/name resolution, and struct/type field enumeration via `dbghelp.dll`
 - **Processor & Interrupt State:** per-CPU `KPCR`/`KPRCB`, `GDT`, `IDT` vector/hook inspection, and `TSS64` stack pointers
+- **Process Dump Reconstruction:** Rebuild PE images from MiniDump files — header/section recovery, heuristic IAT import resolution, single or batch module extraction (`Resolve-ProcessDump`)
 
 ### Process, Handles, Token & Protection
 
@@ -133,6 +134,7 @@ These helpers compose existing IOCTL wrappers (and, for `Map-KernelAddress -Kern
 | `Set-ProcessToken` | Copies process token from `-SourcePid` to `-TargetPid` |
 | `Set-ProcessPrivileges` | Reads/edits `_SEP_TOKEN_PRIVILEGES` bitmasks (`Present`/`Enabled`/`Default`) via PDB offsets and kernel writes |
 | `Scan-PrivilegesTables` | Reads `lsasrv.dll` privilege tables (`AdtpKnownPrivilege`/`LsapKnownPrivilege`) by temporarily unprotecting `lsass` and restoring it |
+| `Resolve-ProcessDump` | Reconstructs PE images from a MiniDump — rebuilds headers, resolves imports via heuristic IAT scan, writes `.nimport` sidecars; `-Module` for single, `-DumpAll` for all |
 
 ### Unhooking & Integrity
 
@@ -573,6 +575,16 @@ try {
     # Set-ProcessProtection -Handle $hFile -ProcessId $PID -Signer WinTcb -Type PP
 
     # <<<<<<<<<<
+
+    # Dump Loaded Process or A Module
+    <#
+    $ProcID   = (Get-Process -Name lsass).ID
+    $ProcSign = Get-ProcessProtection -Handle $hFile -ProcessId $ProcID
+    Set-ProcessProtection -Handle $hFile -ProcessId $ProcID -Signer None -Type None -NoLog | Out-Null
+    #Resolve-ProcessDump-ProcessId $ProcID -OutPath "C:\Users\Administrator\Desktop\lsass_modules" -DumpAll
+    #Resolve-ProcessDump -ProcessId $ProcID -OutPath "C:\Users\Administrator\Desktop\lsasrv_unpacked.dll" -ModuleName lsasrv.dll
+    Set-ProcessProtection -Handle $hFile -ProcessId $ProcID -Signer $ProcSign.Signer -Type $ProcSign.Type -NoLog | Out-Null
+    #>
 
     # Unhook Process Ntdll calls
     # Invoke-UnhookProcess -Handle $hFile -ProcessId $PID
